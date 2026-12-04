@@ -42,6 +42,70 @@ class FakeDriver:
         self.quit_called = True
 
 
+def test_discovery_cache_is_scoped_to_the_room_and_login():
+    calls = []
+
+    def fetch(_room, cookie, _timeout):
+        calls.append(cookie)
+        return _html([{"tasklist": [{"taskId": cookie}]}], [{"id": "one"}])
+
+    service = TaskDiscoveryService(direct_fetcher=fetch)
+    for cookie in ("first", "first", "second", "second"):
+        assert service.discover(11, cookie=cookie).selected_group.task_ids == (cookie,)
+    assert calls == ["first", "second"]
+    service.invalidate(11)
+    assert service.discover(11, cookie="second").selected_group.task_ids == ("second",)
+    assert calls == ["first", "second", "second"]
+
+
+def test_cancellation_during_fast_path_does_not_publish_or_cache():
+    cancel = threading.Event()
+
+    def fast(_room):
+        cancel.set()
+        return (DiscoveredTaskGroup("one", ("one",)),)
+
+    service = TaskDiscoveryService(fast_path=fast)
+    assert service.discover(1, cancel_event=cancel).status == DiscoveryStatus.CANCELLED
+    assert not service._cache
+
+
+def test_late_request_cannot_reverse_invalidation_or_overwrite_newer_result():
+    def invalidate_in_flight(room):
+        service.invalidate(room)
+        return (DiscoveredTaskGroup("old", ("old",)),)
+
+    service = TaskDiscoveryService(fast_path=invalidate_in_flight)
+    assert service.discover(1).selected_group.task_ids == ("old",)
+    assert not service._cache
+
+    def overlap(room):
+        service.fast_path = lambda _: (DiscoveredTaskGroup("new", ("new",)),)
+        assert service.discover(room, force_refresh=True).selected_group.task_ids == ("new",)
+        return (DiscoveredTaskGroup("older", ("older",)),)
+
+    service.fast_path = overlap
+    assert service.discover(1).selected_group.task_ids == ("older",)
+    service.fast_path = lambda _: ()
+    assert service.discover(1).selected_group.task_ids == ("new",)
+
+
+def test_elapsed_total_budget_stops_fallback_and_rejects_late_results(monkeypatch):
+    from bilibili_drops_miner import task_discovery as module
+
+    now = [0.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
+
+    def slow(_room, _cookie, timeout):
+        assert 0 < timeout <= 0.2
+        now[0] += 1
+        return _html([{"tasklist": [{"taskId": "late"}]}], [{"id": "one"}])
+
+    service = TaskDiscoveryService(direct_fetcher=slow, room_status_fetcher=lambda *_: 1 / 0)
+    assert service.discover(1, timeout_seconds=0.2).status == DiscoveryStatus.TIMEOUT
+    assert not service._cache
+
+
 def test_headless_discovery_navigates_to_room_and_selects_active_group() -> None:
     driver = FakeDriver(
         _html(

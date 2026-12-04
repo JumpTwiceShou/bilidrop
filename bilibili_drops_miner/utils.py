@@ -7,9 +7,15 @@ from datetime import datetime
 from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
-import json5
+import pyjson5
+
+from bilibili_drops_miner.activity_calendar import apply_calendar_windows, event_day_numbers
 
 COOKIE_PATTERN = re.compile(r"\s*([^=;\s]+)\s*=\s*([^;]*)")
+LIVE_ROOM_URL = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:https?://)?live\.bilibili\.com/(?:blanc/)?([0-9]+)(?![\w-])",
+    re.IGNORECASE,
+)
 ACTIVITY_WINDOW_PATTERN = re.compile(
     r"(\d{4})年(\d{1,2})月(\d{1,2})日\s*"
     r"(\d{1,2})[：:](\d{2})\s*[-—~～至]+\s*"
@@ -18,15 +24,15 @@ ACTIVITY_WINDOW_PATTERN = re.compile(
 )
 
 
-def _dedupe_preserving_order(values: Iterable[str | int]) -> list:
-    seen: set[str | int] = set()
-    result: list = []
-    for value in values:
-        if value in seen:
+def extract_room_id_from_live_url(text: str) -> int | None:
+    for match in LIVE_ROOM_URL.finditer(text or ""):
+        try:
+            room_id = int(match[1])
+        except ValueError:
             continue
-        seen.add(value)
-        result.append(value)
-    return result
+        if room_id > 0:
+            return room_id
+    return None
 
 
 def parse_room_ids(raw: str) -> list[int]:
@@ -35,7 +41,7 @@ def parse_room_ids(raw: str) -> list[int]:
         cleaned = token.strip()
         if not cleaned:
             continue
-        match = re.search(r"(?:https?://)?live\.bilibili\.com/(?:blanc/)?(\d+)", cleaned)
+        match = LIVE_ROOM_URL.search(cleaned)
         if match:
             cleaned = match.group(1)
         if not cleaned.isdigit():
@@ -44,13 +50,13 @@ def parse_room_ids(raw: str) -> list[int]:
         if room_id <= 0:
             raise ValueError(f"房间号必须大于 0: {cleaned}")
         room_ids.append(room_id)
-    return _dedupe_preserving_order(room_ids)
+    return list(dict.fromkeys(room_ids))
 
 
 def parse_task_ids(raw: str) -> list[str]:
     # 1. 尝试从粘贴的 URL/参数中提取 task_ids 的值
     #    匹配开头、? 或 & 之后的 task_ids=...（直到下一个 & 或结束）
-    match = re.search(r"(?:^|[?&])task_ids=([^&]+)", raw)
+    match = re.search(r"(?:^|[?&])task_ids=([^&#]*)", raw)
     if match:
         raw = unquote(match.group(1))  # 只保留并解码逗号分隔的 ID 列表部分
     # 2. 原有逻辑：统一分隔符并逐项清洗
@@ -64,149 +70,88 @@ def parse_task_ids(raw: str) -> list[str]:
             cleaned = cleaned.split('&', 1)[0].strip()
         if cleaned:
             task_ids.append(cleaned)
-    return _dedupe_preserving_order(task_ids)
+    return list(dict.fromkeys(task_ids))
 
 
 def parse_notification_urls(raw: str) -> list[str]:
     """Parse the GUI/CLI notification list without applying task-id semantics."""
-    values: list[str] = []
-    for token in raw.replace("\n", ",").split(","):
-        cleaned = token.strip()
-        if cleaned:
-            values.append(cleaned)
-    return _dedupe_preserving_order(values)
+    tokens = (token.strip() for token in raw.replace("\n", ",").split(","))
+    return list(dict.fromkeys(filter(None, tokens)))
 
 
-def _is_javascript_identifier_char(char: str) -> bool:
-    return char.isalnum() or char in "_$"
+_JSON_DECODER = json.JSONDecoder()
+_SCRIPT_OPEN = re.compile(r"<script\b[^>]*>", re.IGNORECASE)
+_SCRIPT_END = re.compile(r"</script\b", re.IGNORECASE)
+_JS_COMMENT = r"//[^\r\n\u2028\u2029]*|/\*[\s\S]*?\*/"
+_JS_QUOTED = r''''[^'\\]*(?:\\[\s\S][^'\\]*)*'|"[^"\\]*(?:\\[\s\S][^"\\]*)*"'''
+_JS_TEMPLATE = r"`[^`\\]*(?:\\[\s\S][^`\\]*)*`"
+_JS_IGNORED = f"{_JS_QUOTED}|{_JS_COMMENT}|{_JS_TEMPLATE}"
+_JS_TRIVIA = re.compile(rf"(?:\s+|{_JS_COMMENT})*")
+_JS_TOKENS = re.compile(_JS_IGNORED + r"|(?<![\w$\\])(?P<literal>![01]|undefined)(?![\w$\\])")
+_JS_VALUES = {"!0": "true", "!1": "false", "undefined": "null"}
 
 
-def _normalize_javascript_literals(raw: str) -> str:
-    """Convert the small set of minifier literals unsupported by JSON5.
+def _normalize_javascript_literals(source: str) -> str:
+    def replace(match: re.Match) -> str:
+        literal = match["literal"]
+        if literal is None:
+            return match[0]
+        if literal == "undefined":
+            # An unquoted property named undefined is a valid JSON5 key.
+            next_token = _JS_TRIVIA.match(source, match.end()).end()
+            if source.startswith(":", next_token):
+                return literal
+        return _JS_VALUES[literal]
 
-    The replacement is lexical and never touches quoted strings.  Embedded
-    activity state is data, so deliberately do not execute it with ``eval``.
-    """
-    normalized: list[str] = []
-    index = 0
-    quote = ""
-    escaped = False
-    while index < len(raw):
-        char = raw[index]
-        if quote:
-            normalized.append(char)
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == quote:
-                quote = ""
-            index += 1
-            continue
-
-        if char in {'"', "'"}:
-            quote = char
-            normalized.append(char)
-            index += 1
-            continue
-
-        if raw.startswith("!0", index):
-            next_index = index + 2
-            if (
-                next_index >= len(raw)
-                or not _is_javascript_identifier_char(raw[next_index])
-            ):
-                normalized.append("true")
-                index = next_index
-                continue
-        if raw.startswith("!1", index):
-            next_index = index + 2
-            if (
-                next_index >= len(raw)
-                or not _is_javascript_identifier_char(raw[next_index])
-            ):
-                normalized.append("false")
-                index = next_index
-                continue
-        if raw.startswith("undefined", index):
-            previous = raw[index - 1] if index else ""
-            next_index = index + len("undefined")
-            following = raw[next_index] if next_index < len(raw) else ""
-            if (
-                not _is_javascript_identifier_char(previous)
-                and not _is_javascript_identifier_char(following)
-            ):
-                normalized.append("null")
-                index = next_index
-                continue
-
-        normalized.append(char)
-        index += 1
-    return "".join(normalized)
+    return _JS_TOKENS.sub(replace, source)
 
 
-def _parse_embedded_object(raw: str) -> dict:
-    try:
-        value = json.loads(raw)
-    except json.JSONDecodeError:
-        value = json5.loads(_normalize_javascript_literals(raw))
-    if not isinstance(value, dict):
-        raise ValueError("页面内嵌状态不是对象")
-    return value
-
-
-def _extract_json_object_after_marker(raw: str, marker: str) -> dict:
-    marker_index = raw.find(marker)
-    if marker_index < 0:
-        raise ValueError(f"未找到标记: {marker}")
-
-    object_start = raw.find("{", marker_index + len(marker))
-    if object_start < 0:
-        raise ValueError(f"标记后未找到 JSON 对象: {marker}")
-
-    depth = 0
-    quote = ""
-    escape = False
-    object_end = -1
-
-    for index in range(object_start, len(raw)):
-        char = raw[index]
-        if quote:
-            if escape:
-                escape = False
-            elif char == "\\":
-                escape = True
-            elif char == quote:
-                quote = ""
-            continue
-
-        if char in {'"', "'"}:
-            quote = char
-            continue
-        if char == "{":
-            depth += 1
-            continue
-        if char == "}":
-            depth -= 1
-            if depth == 0:
-                object_end = index + 1
-                break
-
-    if object_end <= object_start:
-        raise ValueError(f"标记后的 JSON 对象不完整: {marker}")
-
-    return _parse_embedded_object(raw[object_start:object_end])
+def _script_bounds(raw: str):
+    opening = _SCRIPT_OPEN.search(raw)
+    if opening is None:  # The browser can also return bare inline JavaScript.
+        yield 0, len(raw)
+    while opening is not None:
+        end = _SCRIPT_END.search(raw, opening.end())
+        yield opening.end(), end.start() if end else len(raw)
+        opening = _SCRIPT_OPEN.search(raw, end.end()) if end else None
 
 
 def _extract_json_object_for_variable(raw: str, variable: str) -> dict:
-    assignment = re.search(rf"{re.escape(variable)}\s*=\s*", raw)
-    if assignment is None:
-        raise ValueError(f"未找到变量: {variable}")
-    return _extract_json_object_after_marker(raw, assignment.group(0))
+    if variable not in raw:
+        raise ValueError(f"未找到对象赋值: {variable}")
+    tokens = re.compile(
+        rf"{_JS_IGNORED}|(?P<assignment>(?<![\w$.]){re.escape(variable)}{_JS_TRIVIA.pattern}=(?![=>]))"
+    )
+    for begin, end in _script_bounds(raw):
+        if raw.find(variable, begin, end) < 0:
+            continue
+        for token in tokens.finditer(raw, begin, end):
+            if not token.lastgroup:
+                continue
+            start = _JS_TRIVIA.match(raw, token.end(), end).end()
+            while start < end and raw[start] == "(":
+                start = _JS_TRIVIA.match(raw, start + 1, end).end()
+            if start >= end or raw[start] != "{":
+                continue
+            try:
+                value, consumed = _JSON_DECODER.raw_decode(raw, start)
+                if consumed <= end:
+                    return value
+            except (ValueError, RecursionError):
+                pass
+
+            source = raw[start:end]
+            if "!" in source or "undefined" in source:
+                source = _normalize_javascript_literals(source)
+            try:
+                return pyjson5.decode(source, some=True, maxdepth=256)
+            except (pyjson5.Json5DecoderException, RecursionError):
+                continue
+    raise ValueError(f"未找到可解析的对象赋值: {variable}")
 
 
 def _task_group_position(position_boxes: list, index: int) -> tuple[float, float] | None:
-    if index >= len(position_boxes):
+    if not 0 <= index < len(position_boxes):
         return None
     position_box = position_boxes[index]
     if not isinstance(position_box, dict):
@@ -261,10 +206,17 @@ def _partition_task_group_indexes(
     return partitioned
 
 
-def _extract_task_ids_from_task_group(task_group: dict, seen: set[str]) -> list[str]:
+def _extract_task_ids_from_task_group(
+    task_group: dict, seen: set[str], *, skip_timer: bool = False,
+) -> list[str]:
     task_ids: list[str] = []
-    for task in task_group.get("tasklist") or []:
+    tasks = task_group.get("tasklist")
+    if not isinstance(tasks, list):
+        return task_ids
+    for task in tasks:
         if not isinstance(task, dict):
+            continue
+        if skip_timer and task.get("taskName") == "计时器":
             continue
         task_id = str(task.get("taskId") or "").strip()
         if not task_id or task_id in seen:
@@ -272,6 +224,18 @@ def _extract_task_ids_from_task_group(task_group: dict, seen: set[str]) -> list[
         seen.add(task_id)
         task_ids.append(task_id)
     return task_ids
+
+
+def _daily_timer_id(task_groups: Iterable[dict]) -> str:
+    ids = {
+        str(task["taskId"]).strip()
+        for group in task_groups
+        if isinstance(group.get("tasklist"), list)
+        for task in group["tasklist"]
+        if isinstance(task, dict) and task.get("taskId") and task.get("taskName") == "计时器"
+        and (str(task.get("periodType")) == "1" or "每日" in str(task.get("taskDes") or ""))
+    }
+    return ids.pop() if len(ids) == 1 else ""
 
 
 def _component_props(component: dict) -> dict:
@@ -296,17 +260,19 @@ def _component_children(component: dict) -> list[dict]:
     return children
 
 
-def _walk_components(value) -> Iterable[dict]:
-    if isinstance(value, list):
-        for item in value:
-            yield from _walk_components(item)
-        return
-    if not isinstance(value, dict):
-        return
-    if isinstance(value.get("name"), str):
-        yield value
-    for child in _component_children(value):
-        yield from _walk_components(child)
+def _walk_components(value, *, stop_at_tabs: bool = False) -> Iterable[dict]:
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, list):
+            pending.extend(reversed(item))
+        elif isinstance(item, dict):
+            name = item.get("name")
+            if stop_at_tabs and name == "EvaTabs":
+                continue
+            if isinstance(name, str):
+                yield item
+            pending.extend(reversed(_component_children(item)))
 
 
 def _normalize_activity_text(value: str) -> str:
@@ -326,31 +292,25 @@ def _normalize_activity_text(value: str) -> str:
     return max(candidates, key=score)
 
 
-def _panel_label(panel: dict, fallback: str) -> str:
-    tab_item = _component_props(panel).get("tabItem")
-    if not isinstance(tab_item, dict):
-        tab_item = {}
-    for key in ("tabItemProps", "activatedTabItemProps"):
-        item_props = tab_item.get(key)
-        if not isinstance(item_props, dict):
-            continue
-        text_content = item_props.get("textContent")
-        if not isinstance(text_content, dict):
-            continue
-        content = str(text_content.get("content") or "").strip()
-        if content:
-            return _normalize_activity_text(content)
+def _panel_label(props: dict, fallback: str) -> str:
+    tab_item = props.get("tabItem")
+    if isinstance(tab_item, dict):
+        for key in ("tabItemProps", "activatedTabItemProps"):
+            item = tab_item.get(key)
+            text = item.get("textContent") if isinstance(item, dict) else None
+            if isinstance(text, dict) and (label := str(text.get("content") or "").strip()):
+                return _normalize_activity_text(label)
     return fallback
 
 
-def _task_ids_from_components(components: Iterable[dict]) -> list[str]:
+def _task_ids_from_components(components: Iterable[dict], *, skip_timer: bool = False) -> list[str]:
     task_ids: list[str] = []
     seen: set[str] = set()
     for component in components:
         if component.get("name") != "EraTasklistPc":
             continue
         task_ids.extend(
-            _extract_task_ids_from_task_group(_component_props(component), seen)
+            _extract_task_ids_from_task_group(_component_props(component), seen, skip_timer=skip_timer)
         )
     return task_ids
 
@@ -363,31 +323,50 @@ def parse_activity_time_window(
         return None
     values = [int(value) for value in match.groups()]
     timezone = ZoneInfo("Asia/Shanghai")
-    start_at = datetime(*values[:5], tzinfo=timezone)
-    end_at = datetime(*values[5:], tzinfo=timezone)
+    try:
+        start_at = datetime(*values[:5], tzinfo=timezone)
+        end_at = datetime(*values[5:], tzinfo=timezone)
+    except ValueError:
+        return None
     if end_at <= start_at:
         return None
     return start_at, end_at
 
 
-def _panel_time_window(panel: dict) -> tuple[datetime, datetime] | None:
-    for component in _walk_components(panel):
-        props = _component_props(component)
-        candidates = [
-            props.get("content"),
-            props.get("text"),
-            props.get("textContent"),
-        ]
-        for candidate in candidates:
-            if isinstance(candidate, dict):
-                candidate = candidate.get("content")
-            window = parse_activity_time_window(str(candidate or ""))
-            if window is not None:
+def _component_texts(props: dict) -> Iterable[str]:
+    for key in ("content", "text", "textContent"):
+        text = props.get(key)
+        if isinstance(text, dict):
+            text = text.get("content")
+        if isinstance(text, str):
+            yield text
+
+
+def _panel_time_window(components: Iterable[dict]) -> tuple[datetime, datetime] | None:
+    for component in components:
+        for text in _component_texts(_component_props(component)):
+            if window := parse_activity_time_window(text):
                 return window
     return None
 
 
-def _extract_nested_eva_task_groups(state: dict) -> list[dict[str, object]]:
+def _date_event_tabs(groups: list[dict[str, object]], text_props: Iterable[dict], page_html: str) -> None:
+    if not any(
+        not group.get("start_at") and event_day_numbers(str(group["label"]))
+        for group in groups
+    ):
+        return
+    texts = [text for props in text_props for text in _component_texts(props)]
+    if not texts:
+        return
+    try:
+        info = _extract_json_object_for_variable(page_html, "window.__BILIACT_PAGEINFO__")
+    except ValueError:
+        info = {}
+    apply_calendar_windows(groups, texts, str(info.get("title") or ""))
+
+
+def _extract_nested_eva_task_groups(state: dict, page_html: str) -> list[dict[str, object]]:
     roots = state.get("layerTree")
     if not isinstance(roots, list):
         roots = [state]
@@ -405,34 +384,46 @@ def _extract_nested_eva_task_groups(state: dict) -> list[dict[str, object]]:
             if item.get("name") == "EvaTabs.Panel"
         ]
         for index, panel in enumerate(panels, start=1):
+            components = list(_walk_components(panel, stop_at_tabs=True))
             task_components = [
                 item
-                for item in _walk_components(panel)
+                for item in components
                 if item.get("name") == "EraTasklistPc"
             ]
-            task_ids = _task_ids_from_components(task_components)
+            label = _panel_label(_component_props(panel), f"任务组 {index}")
+            task_ids = _task_ids_from_components(task_components, skip_timer=bool(event_day_numbers(label)))
             consumed_task_components.update(id(item) for item in task_components)
             if not task_ids:
                 continue
             panel_id = str(_component_props(panel).get("id") or "")
             group: dict[str, object] = {
-                "label": _panel_label(panel, f"任务组 {index}"),
+                "label": label,
                 "task_ids": task_ids,
                 "active": bool(panel_id and panel_id == active_panel_id),
             }
-            time_window = _panel_time_window(panel)
+            time_window = _panel_time_window(components)
             if time_window is not None:
                 group["start_at"] = time_window[0].isoformat()
                 group["end_at"] = time_window[1].isoformat()
             groups.append(group)
 
+    _date_event_tabs(groups, (
+        _component_props(item) for item in _walk_components(roots, stop_at_tabs=True)
+        if item.get("name") == "EvaText"
+    ), page_html)
     orphan_components = [
         item
         for item in all_components
         if item.get("name") == "EraTasklistPc"
         and id(item) not in consumed_task_components
     ]
-    orphan_task_ids = _task_ids_from_components(orphan_components)
+    day_groups = [group for group in groups if event_day_numbers(str(group["label"]))]
+    if day_groups:
+        timer = _daily_timer_id(_component_props(item) for item in all_components if item.get("name") == "EraTasklistPc")
+        if timer and not any(timer in group["task_ids"] for group in groups):
+            for group in day_groups:
+                group["daily_timer_id"] = timer
+    orphan_task_ids = _task_ids_from_components(orphan_components, skip_timer=bool(day_groups))
     if orphan_task_ids:
         groups.append(
             {
@@ -450,10 +441,10 @@ def extract_bili_live_task_groups(page_html: str) -> list[dict[str, object]]:
             page_html,
             "window.__BILIACT_EVAPAGEDATA__",
         )
-        groups = _extract_nested_eva_task_groups(eva_state)
+        groups = _extract_nested_eva_task_groups(eva_state, page_html)
         if groups:
             return groups
-    except (ValueError, json.JSONDecodeError):
+    except ValueError:
         pass
 
     try:
@@ -461,7 +452,7 @@ def extract_bili_live_task_groups(page_html: str) -> list[dict[str, object]]:
             page_html,
             "window.__initialState",
         )
-    except (ValueError, json.JSONDecodeError):
+    except ValueError:
         return []
 
     task_groups = state.get("EraTasklistPc") or []
@@ -474,10 +465,23 @@ def extract_bili_live_task_groups(page_html: str) -> list[dict[str, object]]:
         position_boxes = []
 
     active_panel_id = ""
-    if tabs and isinstance(tabs[0], dict):
+    if isinstance(tabs, list) and tabs and isinstance(tabs[0], dict):
         active_panel_id = str(tabs[0].get("activatedTabPanelId") or "")
 
     groups: list[dict[str, object]] = []
+    has_day_tabs = any(isinstance(panel, dict) and event_day_numbers(_panel_label(panel, "")) for panel in panels)
+    timer = ""
+    if has_day_tabs:
+        timer = _daily_timer_id(item for item in task_groups if isinstance(item, dict))
+        # A standalone timer occupies a layout slot, but belongs to no reward tab.
+        included = [
+            i for i, item in enumerate(task_groups)
+            if not (isinstance(item, dict) and isinstance(item.get("tasklist"), list) and item["tasklist"] and all(
+                isinstance(task, dict) and task.get("taskName") == "计时器" for task in item["tasklist"]
+            ))
+        ]
+        task_groups = [task_groups[i] for i in included]
+        position_boxes = [position_boxes[i] if i < len(position_boxes) else None for i in included]
     task_group_indexes_by_panel = _partition_task_group_indexes(
         task_groups,
         panels,
@@ -487,30 +491,7 @@ def extract_bili_live_task_groups(page_html: str) -> list[dict[str, object]]:
         if not isinstance(panel, dict) or index >= len(task_group_indexes_by_panel):
             continue
 
-        tab_item = panel.get("tabItem") or {}
-        if not isinstance(tab_item, dict):
-            tab_item = {}
-        tab_item_props = tab_item.get("tabItemProps") or {}
-        activated_props = tab_item.get("activatedTabItemProps") or {}
-        if not isinstance(tab_item_props, dict):
-            tab_item_props = {}
-        if not isinstance(activated_props, dict):
-            activated_props = {}
-        tab_text = tab_item_props.get("textContent") or {}
-        activated_text = activated_props.get("textContent") or {}
-        if not isinstance(tab_text, dict):
-            tab_text = {}
-        if not isinstance(activated_text, dict):
-            activated_text = {}
-        label = (
-            str(
-                tab_text.get("content")
-                or activated_text.get("content")
-                or f"任务组 {index + 1}"
-            ).strip()
-            or f"任务组 {index + 1}"
-        )
-        label = _normalize_activity_text(label)
+        label = _panel_label(panel, f"任务组 {index + 1}")
         panel_id = str(panel.get("id") or "")
 
         task_ids: list[str] = []
@@ -521,7 +502,7 @@ def extract_bili_live_task_groups(page_html: str) -> list[dict[str, object]]:
             task_group = task_groups[task_group_index]
             if not isinstance(task_group, dict):
                 continue
-            task_ids.extend(_extract_task_ids_from_task_group(task_group, seen))
+            task_ids.extend(_extract_task_ids_from_task_group(task_group, seen, skip_timer=has_day_tabs))
 
         if not task_ids:
             continue
@@ -530,18 +511,22 @@ def extract_bili_live_task_groups(page_html: str) -> list[dict[str, object]]:
             {
                 "label": label,
                 "task_ids": task_ids,
-                "active": panel_id == active_panel_id,
+                "active": bool(panel_id and panel_id == active_panel_id),
             }
         )
 
+    text_props = state.get("EvaText")
+    if timer and not any(timer in group["task_ids"] for group in groups):
+        for group in groups:
+            if event_day_numbers(str(group["label"])):
+                group["daily_timer_id"] = timer
+    if isinstance(text_props, list):
+        _date_event_tabs(groups, (item for item in text_props if isinstance(item, dict)), page_html)
     return groups
 
 
 def parse_cookie(cookie_text: str) -> dict[str, str]:
-    cookie_map: dict[str, str] = {}
-    for key, value in COOKIE_PATTERN.findall(cookie_text):
-        cookie_map[key] = value
-    return cookie_map
+    return dict(COOKIE_PATTERN.findall(cookie_text))
 
 
 def get_cookie_value(cookie_text: str, key: str) -> str:

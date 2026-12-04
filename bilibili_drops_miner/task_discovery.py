@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import subprocess
 import sys
@@ -7,6 +8,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from datetime import datetime
+from itertools import count
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -22,14 +24,14 @@ from bilibili_drops_miner.gui_parts.browser_utils import (
     browser_label,
     browser_try_order,
 )
-from bilibili_drops_miner.task_page_fetcher import fetch_task_page
+from bilibili_drops_miner.task_page_fetcher import fetch_task_groups
 from bilibili_drops_miner.utils import extract_bili_live_task_groups, parse_cookie
 
 LOGGER = logging.getLogger(__name__)
 
 FastPath = Callable[[int], Iterable[DiscoveredTaskGroup] | None]
 DriverFactory = Callable[[str, bool], object]
-DirectFetcher = Callable[[int, str, float], str]
+DirectFetcher = Callable[[int, str, float], str | list[dict]]
 RoomStatusFetcher = Callable[[int, float], int | None]
 
 
@@ -49,14 +51,18 @@ class TaskDiscoveryService:
         self.cache_ttl_seconds = cache_ttl_seconds
         self.fast_path = fast_path
         self.driver_factory = driver_factory or self._create_driver
-        self.direct_fetcher = direct_fetcher or self._fetch_room_html
+        self.direct_fetcher = direct_fetcher or fetch_task_groups
         self.room_status_fetcher = room_status_fetcher or self._fetch_room_live_status
         self.browser_provider = browser_provider
-        self._cache: dict[int, tuple[float, TaskDiscoveryResult]] = {}
+        self._cache: dict[int, tuple[int, float, bytes, TaskDiscoveryResult]] = {}
         self._cache_lock = threading.Lock()
+        self._cache_sequence = count(1)
+        self._invalidated_through = 0
 
     def invalidate(self, room_id: int | None = None) -> None:
         with self._cache_lock:
+            # In-flight reads may finish, but cannot repopulate an invalidated page.
+            self._invalidated_through = next(self._cache_sequence)
             if room_id is None:
                 self._cache.clear()
             else:
@@ -80,49 +86,83 @@ class TaskDiscoveryService:
                 message="房间号必须大于 0",
             )
         cancel_event = cancel_event or threading.Event()
-        if cancel_event.is_set():
-            return self._cancelled(room_id)
+        deadline = time.monotonic() + max(0.0, timeout_seconds)
 
-        if not force_refresh:
-            cached = self._get_cached(room_id)
-            if cached is not None:
-                return cached
+        def interrupted() -> TaskDiscoveryResult | None:
+            if cancel_event.is_set():
+                return self._cancelled(room_id)
+            if time.monotonic() >= deadline:
+                return TaskDiscoveryResult(room_id, DiscoveryStatus.TIMEOUT, message="任务识别总等待时间已用完")
+            return None
 
-        deadline = time.monotonic() + max(2.0, timeout_seconds)
+        if stop := interrupted():
+            return stop
+
+        account_key = b""
+        sequence = 0
+        if self.cache_ttl_seconds > 0:
+            account_key = hashlib.sha256(cookie.encode()).digest()
+            with self._cache_lock:
+                sequence = next(self._cache_sequence)
+                cached = self._cache.get(room_id)
+            if cached and not force_refresh:
+                _, stored_at, stored_key, result = cached
+                if stored_key == account_key and time.monotonic() - stored_at < self.cache_ttl_seconds:
+                    selected = self._result_from_groups(room_id, result.groups, browser=result.browser)
+                    return interrupted() or selected
+
+        def remember(result: TaskDiscoveryResult) -> TaskDiscoveryResult:
+            if account_key:
+                with self._cache_lock:
+                    previous = self._cache.get(room_id)
+                    if sequence > self._invalidated_through and (not previous or sequence > previous[0]):
+                        self._cache.pop(room_id, None)
+                        self._cache[room_id] = (sequence, time.monotonic(), account_key, result)
+                        if len(self._cache) > 128:
+                            self._cache.pop(next(iter(self._cache)))
+            return result
 
         if self.fast_path is not None:
             try:
                 groups = tuple(self.fast_path(room_id) or ())
+                if stop := interrupted():
+                    return stop
                 if groups:
-                    return self._remember(self._result_from_groups(room_id, groups))
+                    return remember(self._result_from_groups(room_id, groups))
             except Exception:
                 LOGGER.debug("任务发现快速路径失败 room=%s", room_id, exc_info=True)
 
+        if stop := interrupted():
+            return stop
         try:
-            page_html = self.direct_fetcher(
+            page = self.direct_fetcher(
                 room_id,
                 cookie,
-                max(2.0, min(6.0, timeout_seconds / 4)),
+                min(deadline - time.monotonic(), max(2.0, min(6.0, timeout_seconds / 4))),
             )
-            if cancel_event.is_set():
-                return self._cancelled(room_id)
-            groups = self._parse_groups(page_html)
+            if stop := interrupted():
+                return stop
+            groups = self._parse_groups(page) if isinstance(page, str) else self.groups_from_data(page)
+            if stop := interrupted():
+                return stop
             if groups:
                 result = self._result_from_groups(room_id, groups, browser="direct")
                 LOGGER.info("无需启动浏览器，已从房间任务数据中完成识别")
-                return self._remember(result)
+                return remember(result)
         except Exception as exc:
             LOGGER.info(
                 "直接任务数据识别未命中（%s），继续后台兜底", type(exc).__name__
             )
 
+        if stop := interrupted():
+            return stop
         try:
             live_status = self.room_status_fetcher(
                 room_id,
-                max(1.0, min(3.0, timeout_seconds / 6)),
+                min(deadline - time.monotonic(), max(1.0, min(3.0, timeout_seconds / 6))),
             )
-            if cancel_event.is_set():
-                return self._cancelled(room_id)
+            if stop := interrupted():
+                return stop
             if live_status == 0:
                 return TaskDiscoveryResult(
                     room_id=room_id,
@@ -132,7 +172,11 @@ class TaskDiscoveryService:
         except Exception as exc:
             LOGGER.info("直播状态识别未命中（%s），继续后台兜底", type(exc).__name__)
 
+        if stop := interrupted():
+            return stop
         browsers = self.browser_provider(browser_preference)
+        if stop := interrupted():
+            return stop
         if not browsers:
             return TaskDiscoveryResult(
                 room_id=room_id,
@@ -158,7 +202,12 @@ class TaskDiscoveryService:
                 if cancel_event.is_set():
                     return self._cancelled(room_id)
                 driver = self.driver_factory(browser, headless)
-                remaining = max(1, min(10, int(browser_deadline - time.monotonic())))
+                if stop := interrupted():
+                    return stop
+                remaining = min(10, browser_deadline - time.monotonic())
+                if remaining <= 0:
+                    timeout_seen = True
+                    continue
                 if hasattr(driver, "set_page_load_timeout"):
                     driver.set_page_load_timeout(remaining)
                 if hasattr(driver, "set_script_timeout"):
@@ -167,16 +216,20 @@ class TaskDiscoveryService:
                 driver.get(f"https://live.bilibili.com/{room_id}")
 
                 while time.monotonic() < browser_deadline:
-                    if cancel_event.is_set():
-                        return self._cancelled(room_id)
+                    if stop := interrupted():
+                        return stop
                     html = str(getattr(driver, "page_source", "") or "")
                     groups = self._parse_groups(html)
+                    if stop := interrupted():
+                        return stop
                     if groups:
                         result = self._result_from_groups(
                             room_id, groups, browser=browser
                         )
-                        return self._remember(result)
-                    time.sleep(0.5)
+                        return remember(result)
+                    interval = min(0.5, max(0, browser_deadline - time.monotonic()))
+                    if cancel_event.wait(interval):
+                        return self._cancelled(room_id)
                 timeout_seen = True
                 summary = f"{browser_label(browser)} 等待任务面板超时"
                 attempts.append(summary)
@@ -263,6 +316,8 @@ class TaskDiscoveryService:
                 active=bool(group.get("active")),
                 start_at=TaskDiscoveryService._parse_datetime(group.get("start_at")),
                 end_at=TaskDiscoveryService._parse_datetime(group.get("end_at")),
+                calendar_only=bool(group.get("calendar_only")),
+                daily_timer_id=str(group.get("daily_timer_id") or "").strip(),
             )
             for group in groups
         )
@@ -307,7 +362,7 @@ class TaskDiscoveryService:
         selection = select_scheduled_task_group(
             group_tuple, now=datetime.now(ZoneInfo("Asia/Shanghai"))
         )
-        selected = selection.group if selection.phase == "current" else None
+        selected = selection.group if selection.phase in {"current", "calendar"} else None
         status = DiscoveryStatus.SUCCESS if selected else DiscoveryStatus.AMBIGUOUS
         message = (
             f"已识别 {len(selected.task_ids)} 个任务"
@@ -327,24 +382,6 @@ class TaskDiscoveryService:
             browser=browser,
             message=message,
         )
-
-    def _get_cached(self, room_id: int) -> TaskDiscoveryResult | None:
-        with self._cache_lock:
-            cached = self._cache.get(room_id)
-            if cached is None:
-                return None
-            stored_at, result = cached
-            if time.monotonic() - stored_at > self.cache_ttl_seconds:
-                self._cache.pop(room_id, None)
-                return None
-            return self._result_from_groups(
-                room_id, result.groups, browser=result.browser
-            )
-
-    def _remember(self, result: TaskDiscoveryResult) -> TaskDiscoveryResult:
-        with self._cache_lock:
-            self._cache[result.room_id] = (time.monotonic(), result)
-        return result
 
     @staticmethod
     def _cancelled(room_id: int) -> TaskDiscoveryResult:
@@ -385,10 +422,6 @@ class TaskDiscoveryService:
         service = webdriver.ChromeService(log_output=subprocess.DEVNULL)
         configure_service(service)
         return webdriver.Chrome(options=options, service=service)
-
-    @staticmethod
-    def _fetch_room_html(room_id: int, cookie: str, timeout_seconds: float) -> str:
-        return fetch_task_page(room_id, cookie, timeout_seconds)
 
     @staticmethod
     def _fetch_room_live_status(room_id: int, timeout_seconds: float) -> int | None:

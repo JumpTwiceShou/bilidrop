@@ -1,4 +1,6 @@
+import logging
 import os
+from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -73,6 +75,79 @@ def window(monkeypatch, app):
     app.processEvents()
 
 
+def test_log_retention_clear_and_runtime_verbosity(window):
+    from bilibili_drops_miner.gui_parts.log_handler import BufferedLogHandler
+
+    handler = BufferedLogHandler(2)
+    for entry in ("first", "second", "last"):
+        record = logging.LogRecord("test", logging.INFO, "", 0, entry, (), None)
+        handler.handle(record)
+    assert list(handler.drain()) == ["second", "last"]
+    assert not handler.drain()
+
+    logger = logging.getLogger("bilibili_drops_miner.test")
+    window.verbose_check.setChecked(True)
+    logger.debug("queued debug message")
+    window._flush_log_queue()
+    assert "queued debug message" in window.log_text.toPlainText()
+    window.verbose_check.setChecked(False)
+    logger.info("pending before clear")
+    window.clear_logs()
+    logger.debug("hidden debug message")
+    window._flush_log_queue()
+    assert window.log_text.toPlainText() == ""
+
+
+def test_worker_restart_during_stop_retains_stop_deadline(window):
+    worker = window._active_session.controller
+    worker.worker_thread = SimpleNamespace(is_alive=lambda: True)
+    worker.stopping_in_progress = worker.stop_signal_set = True
+    worker.stop_poll_started_at = 42
+    try:
+        assert not worker.start(None, logger=logging.getLogger(__name__))
+        assert worker.stopping_in_progress and worker.stop_signal_set
+        assert worker.stop_poll_started_at == 42
+    finally:
+        worker.worker_thread = None
+
+
+@pytest.mark.parametrize("failure", ["save", "view"])
+def test_profile_deletion_reflects_the_committed_store(window, monkeypatch, failure):
+    from bilibili_drops_miner.gui_parts.cookie_profiles import save_cookie_profiles
+
+    session = window._active_session
+    profile = CookieProfile("example", "fixture-only", credential_id="example")
+    session.credential_id = profile.credential_id
+    session.temporary = False
+    window._cookie_profiles = [profile]
+    window._last_selected_credential_id = profile.credential_id
+    store = window._credential_store
+    monkeypatch.setattr(main_window_module, "save_cookie_profiles", save_cookie_profiles)
+    save_cookie_profiles([profile], credential_store=store)
+
+    def fail(*args, **kwargs):
+        raise OSError("synthetic failure")
+
+    if failure == "save":
+        errors = []
+        monkeypatch.setattr(store, "set_batch", fail)
+        monkeypatch.setattr(window, "_show_error", lambda *args: errors.append(args))
+        window.delete_cookie_profile()
+        assert errors and window._active_session is session
+        assert window._cookie_profiles == [profile]
+        assert window._last_selected_credential_id == profile.credential_id
+        assert store.get(profile.credential_id) == profile.cookie
+    else:
+        with monkeypatch.context() as view:
+            view.setattr(window, "_restore_active_session", fail)
+            with pytest.raises(OSError, match="synthetic failure"):
+                window.delete_cookie_profile()
+        assert store.get(profile.credential_id) == ""
+        assert not window._cookie_profiles
+        assert window._active_session.temporary
+        window._show_session_warning(session.session_id, "late", "deleted account")
+
+
 def _dispose_window(item, app) -> None:
     item._ui_alive = False
     for timer_name in (
@@ -108,7 +183,7 @@ def test_initial_gui_is_guided_and_secrets_are_masked(window, app) -> None:
     assert window.boost_concurrency_btn.text() == "加速执行（本次 100 线程）"
     assert not window.apply_all_switch.isChecked()
     assert window.apply_all_switch.accessibleName() == "应用到所有账号"
-    assert "后台任务检测" in window.auto_mining_description.text()
+    assert "后台等待新任务" in window.auto_mining_description.text()
     assert not any(
         "后台自动" in button.text()
         for button in window.findChildren(QPushButton)
@@ -439,10 +514,10 @@ def test_runtime_table_shows_each_reward_checkpoint(window) -> None:
     )
 
     assert window.task_table.rowCount() == 2
-    assert "观看60分钟" in window.task_table.item(0, 0).text()
-    assert window.task_table.item(0, 4).text() == "已领取"
-    assert "观看120分钟" in window.task_table.item(1, 0).text()
-    assert window.task_table.item(1, 4).text() == "待领取"
+    assert "观看120分钟" in window.task_table.item(0, 0).text()
+    assert window.task_table.item(0, 4).text() == "待领取"
+    assert "观看60分钟" in window.task_table.item(1, 0).text()
+    assert window.task_table.item(1, 4).text() == "已领取"
     assert window.claim_rewards_btn.isEnabled()
 
 
@@ -823,8 +898,11 @@ class _FakeWorkerController:
         self.stop_requests = 0
         self.on_health = None
         self.on_rewards_settled = None
+        self.on_watch_completed = None
         self.task_id_updates = []
         self.fixed_session_targets = []
+        self.refresh_requests = 0
+        self.automatic_boosts = []
 
     def start(
         self,
@@ -834,6 +912,7 @@ class _FakeWorkerController:
         on_health,
         on_task_snapshot,
         on_rewards_settled=None,
+        on_watch_completed=None,
         request_coordinator=None,
     ) -> bool:
         self.starts += 1
@@ -841,7 +920,9 @@ class _FakeWorkerController:
         self.is_running = True
         self.stop_signal_set = False
         self.on_health = on_health
+        self.on_task_snapshot = on_task_snapshot
         self.on_rewards_settled = on_rewards_settled
+        self.on_watch_completed = on_watch_completed
         return True
 
     def request_stop(self, *, logger):
@@ -857,12 +938,75 @@ class _FakeWorkerController:
         self.task_id_updates.append(list(_task_ids))
         return True
 
+    def request_task_refresh(self):
+        self.refresh_requests += 1
+        return True
+
+    def boost_automatic_concurrency(self, reason=""):
+        self.automatic_boosts.append(reason)
+        return self.is_running
+
     def force_fixed_sessions_per_room(self, target):
         self.fixed_session_targets.append(target)
         return self.is_running
 
     def claim_reward_task_ids(self, _task_ids):
         return None
+
+
+def test_replaced_runtime_cannot_publish_queued_health_or_snapshot(window, monkeypatch):
+    session = window._active_session
+    session.controller = _FakeWorkerController()
+    session.cookie, session.rooms_text, session.task_ids_text = "fixture", "123", "daily"
+    session.login_state = LoginState.VALID
+    queued = []
+    monkeypatch.setattr(window, "_post_ui_task", lambda fn, *args: queued.append((fn, args)))
+    assert window._start_account_session(session, interactive=False)
+    session.controller.on_health(RuntimeHealth(state=ApplicationState.ERROR, last_error="old"))
+    session.controller.on_task_snapshot(TaskSnapshot(progresses=(TaskProgress("daily", "old", 2, 1, 1),)))
+    session.controller.is_running = False
+    assert window._start_account_session(session, interactive=False)
+    for callback, args in queued:
+        callback(*args)
+    assert session.application_state == ApplicationState.STARTING
+    assert not session.latest_task_snapshot.progresses
+
+
+def test_health_only_updates_leave_task_widgets_and_actions_intact(window, monkeypatch):
+    session = window._active_session
+    window._apply_session_runtime_health(session.session_id, RuntimeHealth(state=ApplicationState.RUNNING))
+    task = TaskProgress("daily", "Daily", 2, 1, 1)
+    window._apply_task_snapshot(TaskSnapshot(progresses=(task,)))
+    first = window.task_table.item(0, 0)
+    assert window.claim_rewards_btn.isEnabled()
+    with monkeypatch.context() as guard:
+        guard.setattr(window, "_set_application_state", lambda *_: pytest.fail("redundant state transition"))
+        for active in (1, 2, 3):
+            window._apply_session_runtime_health(
+                session.session_id, RuntimeHealth(state=ApplicationState.RUNNING, active_sessions=active)
+            )
+    window._apply_task_snapshot(TaskSnapshot(progresses=(replace(task),)))
+    assert window.task_table.item(0, 0) is first
+    assert "当前 3" in window.runtime_detail_label.text()
+    task.status = 3
+    window._apply_task_snapshot(TaskSnapshot(progresses=(task,)))
+    assert window.task_table.item(0, 2).text() == "已领取"
+    assert not window.claim_rewards_btn.isEnabled()
+
+
+def test_pending_task_message_does_not_cross_account_switch(window):
+    first = window._active_session
+    first.rooms_text = "1"
+    window.rooms_edit.setText("1")
+    window._set_session_task_progress_text(first.session_id, "first pending")
+    window.new_temporary_account()
+    second = window._active_session
+    window._apply_task_snapshot(TaskSnapshot(progresses=(TaskProgress("two", "Second", 1, 0, 1),)))
+    window._flush_log_queue()
+    assert second is not first and window.task_table.item(0, 0).text() == "Second"
+    window._activate_account_session(first.session_id)
+    window._flush_log_queue()
+    assert window.task_table.item(0, 0).text() == "first pending"
 
 
 def test_claimed_rewards_stop_watch_threads_but_keep_monitoring(window) -> None:
@@ -884,8 +1028,11 @@ def test_claimed_rewards_stop_watch_threads_but_keep_monitoring(window) -> None:
     assert session.completion_auto_stop_key == window._completion_run_key(
         ["daily"]
     )
-    assert "观看线程已自动关闭" in session.discovery_status_text
+    assert "观看连接已自动关闭" in session.automation_status_text
     assert window.runtime_state_label.text() == "持续监测任务中"
+    assert "观看连接已自动关闭" in window.discovery_status_label.text()
+    assert "后台" in window.discovery_status_label.text()
+    assert window.start_btn.text() == "停止监测"
 
 
 def test_idle_badge_returns_to_not_running_after_monitoring_is_disabled(
@@ -906,10 +1053,7 @@ def test_idle_badge_returns_to_not_running_after_monitoring_is_disabled(
     assert window.runtime_state_label.text() == "未运行"
 
 
-def test_restart_after_claimed_guard_disables_auto_pause_for_this_run(
-    window,
-    monkeypatch,
-) -> None:
+def _completed_today_session(window):
     session = window._active_session
     session.controller = _FakeWorkerController()
     session.cookie = "DedeUserID=10001; SESSDATA=one"
@@ -917,26 +1061,86 @@ def test_restart_after_claimed_guard_disables_auto_pause_for_this_run(
     session.rooms_text = "23612045"
     session.task_ids_text = "daily"
     session.completion_auto_stop_key = window._completion_run_key(["daily"])
-    messages: list[tuple[str, str]] = []
+    window._restore_active_session()
+    return session
+
+
+def test_explicitly_confirmed_restart_of_completed_tasks_is_not_auto_stopped(
+    window,
+    monkeypatch,
+) -> None:
+    session = _completed_today_session(window)
+    prompts: list[bool] = []
     monkeypatch.setattr(
         window,
-        "_show_info",
-        lambda title, message: messages.append((title, message)),
+        "_confirm_continue_completed_watch",
+        lambda: prompts.append(True) or True,
     )
+    monkeypatch.setattr(window, "_automatic_mining_tick", lambda: None)
 
-    assert window._start_account_session(session, interactive=True)
+    window.toggle_run_scope()
+
+    assert prompts == [True]
+    assert session.controller.starts == 1
     assert session.completion_auto_stop_bypass
-    assert messages and messages[0][0] == "继续挂机"
-    assert "本次不会自动暂停" in messages[0][1]
-
-    window._stop_runtime_after_rewards_claimed(
-        session.session_id,
-        ("daily",),
+    window._apply_session_runtime_health(
+        session.session_id, RuntimeHealth(state=ApplicationState.RUNNING)
     )
+    assert window.runtime_state_label.text() == "运行中"
+    assert "不会自动结束" in window.discovery_status_label.text()
+
+    for rewards_settled in (False, True):
+        window._stop_runtime_after_watch_completed(
+            session.session_id,
+            ("daily",),
+            rewards_settled,
+        )
 
     assert session.controller.is_running
     assert session.controller.stop_requests == 0
-    assert "请手动停止" in session.discovery_status_text
+    assert "请手动停止" in session.automation_status_text
+
+
+def test_declined_restart_of_completed_tasks_only_keeps_monitoring(
+    window,
+    monkeypatch,
+) -> None:
+    session = _completed_today_session(window)
+    monkeypatch.setattr(window, "_confirm_continue_completed_watch", lambda: False)
+    monkeypatch.setattr(window, "_automatic_mining_tick", lambda: None)
+
+    window.toggle_run_scope()
+
+    assert session.controller.starts == 0
+    assert not session.completion_auto_stop_bypass
+    assert session.session_id in window._automatic_mining_session_ids
+    assert window.runtime_state_label.text() == "持续监测任务中"
+    assert window.start_btn.text() == "停止监测"
+
+
+def test_all_accounts_start_skips_completed_account_without_prompt(
+    window,
+    monkeypatch,
+) -> None:
+    session = _completed_today_session(window)
+
+    def fail_prompt():
+        raise AssertionError("batch start must not prompt")
+
+    monkeypatch.setattr(window, "_confirm_continue_completed_watch", fail_prompt)
+    monkeypatch.setattr(window, "_automatic_mining_tick", lambda: None)
+
+    window._start_continuous_scope((session,), interactive=False)
+
+    assert session.controller.starts == 0
+    assert session.session_id in window._automatic_mining_session_ids
+
+
+def test_unconfirmed_direct_restart_does_not_disable_completion_stop(window) -> None:
+    session = _completed_today_session(window)
+
+    assert window._start_account_session(session, interactive=True)
+    assert not session.completion_auto_stop_bypass
 
 
 def test_new_task_group_restores_completion_auto_pause(window) -> None:
@@ -992,7 +1196,7 @@ def test_run_owner_is_assigned_before_worker_start(window, monkeypatch) -> None:
     session.cookie = "DedeUserID=10001; SESSDATA=one"
     session.login_state = LoginState.VALID
     window.cookie_edit.setText(session.cookie)
-    window.rooms_edit.setText("23612045")
+    window.rooms_edit.setText("123")
     monkeypatch.setattr(window, "_schedule_task_refresh", lambda: None)
 
     window.start()
@@ -1011,7 +1215,7 @@ def test_worker_start_exception_restores_run_owner(window, monkeypatch) -> None:
     session.cookie = "DedeUserID=10001; SESSDATA=one"
     session.login_state = LoginState.VALID
     window.cookie_edit.setText(session.cookie)
-    window.rooms_edit.setText("23612045")
+    window.rooms_edit.setText("123")
     errors: list[tuple[str, str]] = []
     monkeypatch.setattr(
         window,
@@ -1251,13 +1455,13 @@ def test_room_and_cookie_can_start_without_task_ids(window, monkeypatch) -> None
     window._active_session.cookie = "DedeUserID=10001; SESSDATA=fixture"
     window._active_session.login_state = LoginState.VALID
     window.cookie_edit.setText(window._active_session.cookie)
-    window.rooms_edit.setText("23612045")
+    window.rooms_edit.setText("123")
     window.task_ids_edit.clear()
 
     window.start()
 
     assert controller.starts == 1
-    assert controller.configs[0].room_ids == [23612045]
+    assert controller.configs[0].room_ids == [123]
     assert controller.configs[0].task_ids == []
     assert controller.configs[0].thread_count == 32
     assert not controller.configs[0].automatic_start_in_steady_mode
@@ -1310,9 +1514,12 @@ def test_scope_switch_applies_run_toggle_to_current_or_all_accounts(
     assert window._automatic_mining_session_ids == {second.session_id}
     assert window.start_btn.text() == "停止"
 
+    # Stop ends watching and background monitoring together, so nothing
+    # can restart the account behind the user's back.
     window.toggle_run_scope()
     assert not second.controller.is_running
-    assert window._automatic_mining_session_ids == {second.session_id}
+    assert window._automatic_mining_session_ids == set()
+    assert window.start_btn.text() == "开始"
 
     window.apply_all_switch.setChecked(True)
     window.toggle_run_scope()
@@ -1329,6 +1536,7 @@ def test_scope_switch_applies_run_toggle_to_current_or_all_accounts(
     window.toggle_run_scope()
     assert not first.controller.is_running
     assert not second.controller.is_running
+    assert window._automatic_mining_session_ids == set()
 
 
 def test_legacy_background_toggle_uses_unified_run_control(
@@ -1366,7 +1574,7 @@ def test_legacy_background_toggle_uses_unified_run_control(
 
     window.toggle_background_auto_scope()
     assert not second.controller.is_running
-    assert window._automatic_mining_session_ids == {second.session_id}
+    assert window._automatic_mining_session_ids == set()
 
     window.apply_all_switch.setChecked(True)
     window.toggle_background_auto_scope()
@@ -1629,7 +1837,7 @@ def test_expired_automatic_task_clears_stale_progress_and_stops_auto_runtime(
     assert session.task_started_at is None
     assert session.task_ends_at is None
     assert not session.latest_task_snapshot.progresses
-    assert "旧任务已结束" in session.discovery_status_text
+    assert "旧任务已结束" in session.automation_status_text
 
 
 @pytest.mark.parametrize("target", ["new", "existing", "empty"])
@@ -1720,8 +1928,11 @@ def test_partial_progress_cannot_stop_automatic_mining(window, monkeypatch):
     assert "全部完成" not in session.discovery_status_text
 
 
+@pytest.mark.parametrize("callback", ["rewards", "watch"])
 @pytest.mark.parametrize("replacement", ["task", "run"])
-def test_old_reward_callback_cannot_stop_replacement_work(window, monkeypatch, replacement):
+def test_old_reward_callback_cannot_stop_replacement_work(
+    window, monkeypatch, replacement, callback
+):
     session = window._active_session
     session.controller = _FakeWorkerController()
     session.cookie = "DedeUserID=10001; SESSDATA=one"
@@ -1732,8 +1943,10 @@ def test_old_reward_callback_cannot_stop_replacement_work(window, monkeypatch, r
     queued = []
     monkeypatch.setattr(window, "_post_ui_task", lambda callback, *args: queued.append((callback, args)))
     assert window._start_account_session(session, interactive=False)
-    old_callback = session.controller.on_rewards_settled
-    old_callback(("old",))
+    if callback == "rewards":
+        session.controller.on_rewards_settled(("old",))
+    else:
+        session.controller.on_watch_completed(("old",), False)
     if replacement == "task":
         session.task_ids_text = "new"
     else:
@@ -1742,6 +1955,429 @@ def test_old_reward_callback_cannot_stop_replacement_work(window, monkeypatch, r
     for callback, args in queued:
         callback(*args)
     assert session.controller.stop_requests == 0
+
+
+@pytest.mark.parametrize("dates", ["current", "future", "expired", "unknown"])
+def test_event_monitor_claims_across_tabs_and_sorts_by_live_reward_state(window, monkeypatch, dates):
+    from datetime import timedelta
+
+    session = window._active_session
+    session.controller = _FakeWorkerController()
+    window.rooms_edit.setText(str(main_window_module.OVERWATCH_ESPORTS_ROOM_ID))
+    window.cookie_edit.setText("bili_jct=fixture")
+    session.cookie = window.cookie_edit.text()
+    session.login_state = LoginState.VALID
+    monkeypatch.setattr(window, "_automatic_mining_tick", lambda: None)
+    window.start()
+    assert session.session_id in window._automatic_mining_session_ids and not session.controller.is_running
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).replace(hour=0, minute=0, second=0, microsecond=0)
+    first = today + timedelta(days={"current": 0, "future": 3, "expired": -10, "unknown": 0}[dates])
+    groups = tuple(
+        DiscoveredTaskGroup(label, (key,), i == 0,
+                            None if dates == "unknown" else first + timedelta(days=i),
+                            None if dates == "unknown" else first + timedelta(days=i + 1),
+                            dates != "unknown", "timer")
+        for i, (label, key) in enumerate([("DAY1-2", "old"), ("DAY3", "three"), ("DAY4", "four")])
+    )
+    samples = iter([0, 0, 5, None, 3, "error"])
+    attempts = []
+    reads = []
+    full_now_ready = False
+
+    class AccountClient:
+        async def get_task_progress(self, ids, *, allow_missing):
+            assert allow_missing
+            reads.append(tuple(ids))
+            minutes = next(samples)
+            if minutes == "error":
+                raise OSError("奖励服务暂不可用")
+            nodes = [
+                TaskCheckpointProgress("spray", "喷漆", 2, 8, 10),
+                TaskCheckpointProgress("badge", "徽章", 2 if full_now_ready else 1, 15, 15),
+                TaskCheckpointProgress("skin", "皮肤", 1, 15, 30),
+            ]
+            progress = [TaskProgress("three", "观赛", 1, 15, 30, nodes),
+                        TaskProgress("old", "旧奖励", 3, 60, 60)]
+            if minutes is not None:
+                progress.append(TaskProgress("timer", "计时器", 2, minutes, 480))
+            return progress  # DAY4 has not been returned for this account.
+
+        async def get_live_room_info(self, room_id):
+            return SimpleNamespace(live_status=1)
+
+        async def receive_all_mission_rewards(self, ids, *, can_claim):
+            assert can_claim()
+            attempts.append(tuple(ids))
+            return [SimpleNamespace(task_id=key, success=len(attempts) != 1) for key in ids]
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(main_window_module, "BilibiliClient", lambda _: AccountClient())
+    monkeypatch.setattr(main_window_module.webbrowser, "open", lambda *_: pytest.fail("unexpected player"))
+    monkeypatch.setattr(
+        window,
+        "_post_ui_task",
+        lambda callback, *args: callback(*args),
+    )
+    monkeypatch.setattr(window, "_automatic_discovery_service", SimpleNamespace(
+        discover=lambda *a, **kw: SimpleNamespace(groups=groups, message=""),
+    ))
+
+    def poll():
+        window._run_automatic_account_check(
+            session.session_id, session.configuration_generation, session.cookie,
+            main_window_module.OVERWATCH_ESPORTS_ROOM_ID,
+            session.controller.is_running,
+        )
+        return [(window.task_table.item(i, 0).text(), window.task_table.item(i, 4).text())
+                for i in range(window.task_table.rowCount())]
+
+    rows = poll()
+    assert attempts == [("spray",)]
+    assert rows == [("DAY3 · 观赛 · 喷漆", "待领取"), ("DAY3 · 观赛 · 徽章", "等待服务器确认"),
+                    ("DAY3 · 观赛 · 皮肤", "完成后自动领取"), ("DAY1-2 · 旧奖励", "已领取")]
+    rows = poll()
+    assert attempts == [("spray",), ("spray",)] and not session.event_timer_advancing
+    assert rows[0] == ("DAY3 · 观赛 · 徽章", "等待服务器确认")
+    assert rows[-1] == ("DAY3 · 观赛 · 喷漆", "已领取")
+    full_now_ready = True
+    rows = poll()
+    assert rows[0] == ("DAY3 · 观赛 · 皮肤", "完成后自动领取")
+    assert session.event_timer_advancing and session.event_timer_minutes == 5
+    assert session.next_automatic_check_at - session.last_automatic_check_at == session.task_query_interval_seconds
+    poll()
+    poll()
+    assert attempts == [("spray",), ("spray",), ("badge",)]
+    assert poll() == rows and "奖励服务暂不可用" in session.automation_status_text
+    assert reads == [("old", "three", "four", "timer")] * 6
+    assert session.event_timer_minutes == 3 and session.event_groups == groups
+    assert session.controller.is_running
+    assert session.controller.configs[0].task_ids == ["old", "three", "four"]
+
+
+def test_event_timer_increase_starts_the_original_runtime(window):
+    session = window._active_session
+    session.controller = _FakeWorkerController()
+    session.cookie = "bili_jct=fixture"
+    session.login_state = LoginState.VALID
+    session.rooms_text = str(main_window_module.OVERWATCH_ESPORTS_ROOM_ID)
+    window._automatic_mining_session_ids.add(session.session_id)
+    window._restore_active_session()
+
+    group = DiscoveredTaskGroup(
+        "DAY3",
+        ("day3",),
+        daily_timer_id="timer",
+    )
+    window._set_event_reward_groups(session, (group,))
+    session.observe_event_timer(
+        datetime.now(ZoneInfo("Asia/Shanghai")).date(),
+        30,
+    )
+    task = TaskProgress(
+        "day3",
+        "DAY3 观赛",
+        1,
+        30,
+        60,
+        [TaskCheckpointProgress("day3-60", "60 分钟", 1, 30, 60)],
+    )
+
+    window._apply_automatic_account_check(
+        AutomaticAccountCheckResult(
+            session_id=session.session_id,
+            selection=ScheduledTaskSelection(group, "calendar", 900),
+            generation=session.configuration_generation,
+            snapshot=TaskSnapshot(progresses=(task,)),
+            live_status=1,
+            event_groups=(group,),
+            checked_on=datetime.now(ZoneInfo("Asia/Shanghai")).date(),
+            timer_minutes=31,
+        )
+    )
+
+    assert session.controller.starts == 1
+    assert session.controller.configs[0].task_ids == ["day3"]
+    assert not session.controller.configs[0].automatic_start_in_steady_mode
+    assert session.controller.is_running
+    assert "已启动原版挂机" in session.automation_status_text
+
+
+def test_unchanged_event_timer_keeps_the_runtime_idle(window):
+    session = window._active_session
+    session.controller = _FakeWorkerController()
+    session.cookie = "bili_jct=fixture"
+    session.login_state = LoginState.VALID
+    session.rooms_text = str(main_window_module.OVERWATCH_ESPORTS_ROOM_ID)
+    window._automatic_mining_session_ids.add(session.session_id)
+    window._restore_active_session()
+
+    group = DiscoveredTaskGroup("DAY3", ("day3",), daily_timer_id="timer")
+    window._set_event_reward_groups(session, (group,))
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    session.observe_event_timer(today, 30)
+    task = TaskProgress("day3", "DAY3 观赛", 1, 30, 60)
+
+    window._apply_automatic_account_check(
+        AutomaticAccountCheckResult(
+            session_id=session.session_id,
+            selection=ScheduledTaskSelection(group, "calendar", 900),
+            generation=session.configuration_generation,
+            snapshot=TaskSnapshot(progresses=(task,)),
+            live_status=1,
+            event_groups=(group,),
+            checked_on=today,
+            timer_minutes=30,
+        )
+    )
+
+    assert session.controller.starts == 0
+    assert not session.controller.is_running
+    assert not session.event_timer_advancing
+    assert "最低保留 1 路心跳" in session.automation_status_text
+
+
+def test_new_claimable_event_reward_starts_the_original_runtime(window):
+    session = window._active_session
+    session.controller = _FakeWorkerController()
+    session.cookie = "bili_jct=fixture"
+    session.login_state = LoginState.VALID
+    session.rooms_text = str(main_window_module.OVERWATCH_ESPORTS_ROOM_ID)
+    window._automatic_mining_session_ids.add(session.session_id)
+    window._restore_active_session()
+
+    group = DiscoveredTaskGroup("DAY3", ("day3",), daily_timer_id="timer")
+    window._set_event_reward_groups(session, (group,))
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    session.observe_event_timer(today, 30)
+    task = TaskProgress(
+        "day3",
+        "DAY3 观赛",
+        1,
+        30,
+        60,
+        [TaskCheckpointProgress("ready", "30 分钟", 2, 30, 30)],
+    )
+
+    window._apply_automatic_account_check(
+        AutomaticAccountCheckResult(
+            session_id=session.session_id,
+            selection=ScheduledTaskSelection(group, "calendar", 900),
+            generation=session.configuration_generation,
+            snapshot=TaskSnapshot(progresses=(task,)),
+            live_status=1,
+            claimable_ids=("ready",),
+            event_groups=(group,),
+            checked_on=today,
+            timer_minutes=30,
+        )
+    )
+
+    assert session.controller.starts == 1
+    assert session.controller.is_running
+    assert "已启动原版挂机" in session.automation_status_text
+
+
+def test_event_monitor_claims_ready_reward_while_manual_runtime_is_running(
+    window, monkeypatch,
+):
+    from datetime import timedelta
+
+    session = window._active_session
+    session.controller = _FakeWorkerController()
+    session.controller.is_running = True
+    session.run_owner = RunOwner.MANUAL
+    session.cookie = "bili_jct=fixture"
+    session.rooms_text = str(main_window_module.OVERWATCH_ESPORTS_ROOM_ID)
+    window._automatic_mining_session_ids.add(session.session_id)
+
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    group = DiscoveredTaskGroup(
+        "DAY3",
+        ("three",),
+        start_at=now - timedelta(hours=1),
+        end_at=now + timedelta(hours=1),
+        calendar_only=True,
+        daily_timer_id="timer",
+    )
+    claim_calls = []
+
+    class RunningAccountClient:
+        async def get_task_progress(self, ids, *, allow_missing):
+            assert ids == ["three", "timer"] and allow_missing
+            return [
+                TaskProgress(
+                    "three",
+                    "DAY3 观赛",
+                    1,
+                    30,
+                    60,
+                    [TaskCheckpointProgress("ready", "30 分钟", 2, 30, 30)],
+                ),
+                TaskProgress("timer", "计时器", 1, 30, 480),
+            ]
+
+        async def get_live_room_info(self, room_id):
+            return SimpleNamespace(live_status=1)
+
+        async def receive_all_mission_rewards(self, ids, *, can_claim):
+            assert can_claim()
+            claim_calls.append(tuple(ids))
+            return [SimpleNamespace(task_id=ids[0], success=True)]
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(
+        main_window_module, "BilibiliClient", lambda _cookie: RunningAccountClient()
+    )
+    monkeypatch.setattr(
+        window,
+        "_automatic_discovery_service",
+        SimpleNamespace(
+            discover=lambda *args, **kwargs: SimpleNamespace(
+                groups=(group,), message=""
+            )
+        ),
+    )
+    delivered = []
+    monkeypatch.setattr(
+        window,
+        "_post_ui_task",
+        lambda callback, result: (delivered.append(result), callback(result)),
+    )
+
+    window._run_automatic_account_check(
+        session.session_id,
+        session.configuration_generation,
+        session.cookie,
+        main_window_module.OVERWATCH_ESPORTS_ROOM_ID,
+        True,
+    )
+
+    assert claim_calls == [("ready",)]
+    assert delivered[0].claimed_ids == ("ready",)
+    assert session.event_groups == (group,)
+    assert session.event_claimed_ids == {"ready"}
+    assert session.controller.is_running
+    assert session.controller.task_id_updates[-1] == ["three"]
+
+
+def test_ordinary_background_claim_stays_owned_by_running_runtime(
+    window, monkeypatch,
+):
+    session = window._active_session
+    session.controller = _FakeWorkerController()
+    session.controller.is_running = True
+    session.run_owner = RunOwner.MANUAL
+    window._automatic_mining_session_ids.add(session.session_id)
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    group = DiscoveredTaskGroup(
+        "current",
+        ("parent",),
+        start_at=now.replace(hour=0, minute=0, second=0, microsecond=0),
+        end_at=now.replace(hour=23, minute=59, second=59, microsecond=999999),
+    )
+    claim_calls = []
+
+    class RuntimeOwnedClient:
+        async def get_task_progress(self, ids):
+            return [TaskProgress("parent", "任务", 2, 1, 1)]
+
+        async def get_live_room_info(self, room_id):
+            return SimpleNamespace(live_status=1)
+
+        async def receive_all_mission_rewards(self, ids):
+            claim_calls.append(tuple(ids))
+            return []
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(
+        main_window_module, "BilibiliClient", lambda _cookie: RuntimeOwnedClient()
+    )
+    monkeypatch.setattr(
+        window,
+        "_automatic_discovery_service",
+        SimpleNamespace(
+            discover=lambda *args, **kwargs: SimpleNamespace(
+                groups=(group,), message=""
+            )
+        ),
+    )
+    monkeypatch.setattr(window, "_post_ui_task", lambda *args: None)
+
+    window._run_automatic_account_check(
+        session.session_id,
+        session.configuration_generation,
+        "fixture",
+        123,
+        True,
+    )
+
+    assert claim_calls == []
+
+
+def test_manual_event_discovery_and_claim_use_all_reward_groups(window, monkeypatch):
+    from bilibili_drops_miner.task_discovery import TaskDiscoveryService
+
+    session = window._active_session
+    groups = (DiscoveredTaskGroup("DAY1-2", ("old",), True, daily_timer_id="timer"),
+              DiscoveredTaskGroup("DAY3", ("new",), daily_timer_id="timer"))
+    reads, claims = [], []
+    monkeypatch.setattr(session.task_controller, "refresh", lambda **_: reads.append(session.task_controller._get_task_ids()))
+    monkeypatch.setattr(session.task_controller, "claim_rewards", lambda: claims.append(session.task_controller._get_task_ids()))
+    monkeypatch.setattr(main_window_module.webbrowser, "open", lambda *_: pytest.fail("unexpected player"))
+    window.browser_actions._handle_background_discovery(TaskDiscoveryService._result_from_groups(123, groups))
+    window.claim_rewards()
+    assert reads == claims == [["old", "new"]]
+    assert session.event_groups == groups and session.task_ids_text == ""
+    window._apply_auto_room_id(456)
+    assert not session.event_groups and not session.task_controller._get_task_ids()
+
+
+def test_event_check_rebases_timer_at_beijing_midnight_and_discards_old_result(window, monkeypatch):
+    from datetime import timedelta
+
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    yesterday = today - timedelta(days=1)
+    session = window._active_session
+    group = DiscoveredTaskGroup("DAY1-2", ("old",), daily_timer_id="timer")
+    window._automatic_mining_session_ids.add(session.session_id)
+    scheduled = []
+    monkeypatch.setattr(main_window_module.QTimer, "singleShot", lambda delay, fn: scheduled.append(delay))
+    window._set_event_reward_groups(session, (group,))
+    session.observe_event_timer(yesterday, 20)
+    session.observe_event_timer(yesterday, 30)
+    session.event_claimed_ids = frozenset(["old"])
+    result = AutomaticAccountCheckResult(
+        session.session_id, ScheduledTaskSelection(group, "calendar", 900),
+        generation=session.configuration_generation, event_groups=(group,), checked_on=yesterday, timer_minutes=35,
+    )
+    window._apply_automatic_account_check(result)
+    assert scheduled == [0] and session.event_timer_minutes == 30
+    window._apply_automatic_account_check(replace(result, checked_on=today, timer_minutes=1))
+    assert session.event_timer_minutes == 1 and not session.event_timer_advancing
+    assert not session.event_claimed_ids
+
+
+def test_manual_refresh_wakes_armed_event_claims_without_skipping_failed_claim_backoff(window, monkeypatch):
+    session = window._active_session
+    group = DiscoveredTaskGroup("DAY3", ("task",))
+    window._set_event_reward_groups(session, (group,))
+    scheduled = []
+    monkeypatch.setattr(main_window_module.QTimer, "singleShot", lambda delay, fn: scheduled.append(delay))
+    snapshot = TaskSnapshot(progresses=(TaskProgress("task", "观赛", 2, 1, 1),))
+    session.task_controller._set_task_snapshot(snapshot)
+    assert not scheduled
+    window._automatic_mining_session_ids.add(session.session_id)
+    session.task_controller._set_task_snapshot(snapshot)
+    assert scheduled == [0]
+    session.event_retry_ids = frozenset(["task"])
+    session.task_controller._set_task_snapshot(snapshot)
+    assert scheduled == [0]
 
 
 def test_background_claim_results_follow_ids_instead_of_response_order(window, monkeypatch):
@@ -1775,6 +2411,8 @@ def test_background_claim_results_follow_ids_instead_of_response_order(window, m
         discover=lambda *args, **kwargs: SimpleNamespace(groups=(group,), message=""),
     ))
     monkeypatch.setattr(window, "_post_ui_task", lambda callback, result: captured.append(result))
+    # Background claims only happen while monitoring is armed.
+    window._automatic_mining_session_ids.add(session.session_id)
     window._run_automatic_account_check(
         session.session_id, session.configuration_generation, "synthetic", 123, False,
     )
@@ -1819,17 +2457,14 @@ def test_stale_automatic_result_cannot_overwrite_new_configuration(
     assert session.automation_state == AutomationState.ARMED
 
 
-@pytest.mark.parametrize("phase", ["future", "current"])
-def test_background_check_waits_for_runtime_reward_callback_before_stop(
+def test_background_check_does_not_stop_manual_run_for_future_task(
     window,
     monkeypatch,
-    phase,
 ) -> None:
     session = window._active_session
     session.controller = _FakeWorkerController()
     session.controller.is_running = True
     session.run_owner = RunOwner.MANUAL
-    session.configuration_generation = 0
     window._automatic_mining_session_ids.add(session.session_id)
     stopped: list[str] = []
     monkeypatch.setattr(
@@ -1844,29 +2479,18 @@ def test_background_check_waits_for_runtime_reward_callback_before_stop(
         start_at=datetime(2026, 8, 2, 10, tzinfo=ZoneInfo("Asia/Shanghai")),
         end_at=datetime(2026, 8, 2, 13, tzinfo=ZoneInfo("Asia/Shanghai")),
     )
-    snapshot = (
-        TaskSnapshot()
-        if phase == "future"
-        else TaskSnapshot(
-            progresses=(TaskProgress("daily", "测试任务", 3, 60, 60),)
-        )
-    )
 
     window._apply_automatic_account_check(
         AutomaticAccountCheckResult(
             session_id=session.session_id,
-            selection=ScheduledTaskSelection(group, phase, 15 * 60),
-            snapshot=snapshot,
+            selection=ScheduledTaskSelection(group, "future", 15 * 60),
             live_status=1,
         )
     )
 
     assert stopped == []
     assert session.controller.is_running
-    assert session.run_owner == RunOwner.MANUAL
-    if phase == "current":
-        assert "正在结束观看线程" in session.discovery_status_text
-        assert session.automation_state == AutomationState.CLAIMING
+    assert session.automation_state == AutomationState.WAITING_TASK
 
 
 def test_loading_settings_stops_auto_runtime_but_preserves_manual_runtime(
@@ -1904,3 +2528,422 @@ def test_loading_settings_stops_auto_runtime_but_preserves_manual_runtime(
     assert not window._automatic_mining_session_ids
     assert manual.automation_state == AutomationState.OFF
     assert automatic.automation_state == AutomationState.OFF
+
+
+# ---------- completed-watch shutdown and background monitoring ----------
+
+
+def _monitored_running_session(window, monkeypatch, *, task_ids="daily"):
+    monkeypatch.setattr(window, "_schedule_task_refresh", lambda: None)
+    monkeypatch.setattr(window, "_automatic_mining_tick", lambda: None)
+    monkeypatch.setattr(
+        window, "_post_ui_task", lambda callback, *args: callback(*args)
+    )
+    session = window._active_session
+    session.controller = _FakeWorkerController()
+    session.cookie = "DedeUserID=10001; SESSDATA=one"
+    session.login_state = LoginState.VALID
+    session.rooms_text = "23612045"
+    session.task_ids_text = task_ids
+    window._restore_active_session()
+    window.toggle_run_scope()
+    assert session.controller.is_running
+    assert session.session_id in window._automatic_mining_session_ids
+    window._apply_session_runtime_health(
+        session.session_id, RuntimeHealth(state=ApplicationState.RUNNING)
+    )
+    return session
+
+
+def _current_check(session, group, progresses, *, live_status=1, **extra):
+    return AutomaticAccountCheckResult(
+        session_id=session.session_id,
+        selection=ScheduledTaskSelection(group, "current", 15 * 60),
+        generation=session.configuration_generation,
+        snapshot=TaskSnapshot(progresses=tuple(progresses)),
+        live_status=live_status,
+        **extra,
+    )
+
+
+def test_full_watch_progress_with_unclaimed_reward_closes_watch_and_keeps_monitoring(
+    window,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(main_window_module, "time", lambda: 10_000.0)
+    session = _monitored_running_session(window, monkeypatch)
+    session.next_automatic_check_at = 10_000.0 + 900
+
+    # The runtime's task monitor reports full progress with a failed claim.
+    session.controller.on_watch_completed(("daily",), False)
+
+    assert not session.controller.is_running
+    assert session.controller.stop_requests == 1
+    assert session.session_id in window._automatic_mining_session_ids
+    assert session.completion_auto_stop_key == window._completion_run_key(["daily"])
+    # Claim retries move to background monitoring right away.
+    assert session.next_automatic_check_at == 10_000.0 + 60
+    assert "尚有奖励未领取" in session.automation_status_text
+    assert "已全部领取" not in session.automation_status_text
+    assert window.runtime_state_label.text() == "持续监测任务中"
+    assert window.start_btn.text() == "停止监测"
+
+
+def test_unmonitored_runtime_keeps_watching_until_rewards_settle(
+    window,
+    monkeypatch,
+) -> None:
+    session = _monitored_running_session(window, monkeypatch)
+    # e.g. "加载设置" disarms monitoring but keeps a manual run.
+    window._automatic_mining_session_ids.clear()
+
+    session.controller.on_watch_completed(("daily",), False)
+    assert session.controller.is_running
+    assert "观看连接会保持到奖励领取成功" in session.automation_status_text
+
+    session.controller.on_rewards_settled(("daily",))
+    assert not session.controller.is_running
+
+
+def test_background_check_closes_finished_watch_when_callback_was_lost(
+    window,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(main_window_module, "time", lambda: 20_000.0)
+    session = _monitored_running_session(window, monkeypatch)
+    group = DiscoveredTaskGroup("今日任务", ("daily",), active=True)
+
+    window._apply_automatic_account_check(
+        _current_check(session, group, [TaskProgress("daily", "观看", 2, 60, 60)])
+    )
+
+    assert session.controller.stop_requests == 1
+    assert not session.controller.is_running
+    assert session.session_id in window._automatic_mining_session_ids
+    assert session.completion_auto_stop_key == window._completion_run_key(["daily"])
+    assert session.next_automatic_check_at == 20_000.0 + 60
+    assert "待领取" in session.automation_status_text
+
+
+def test_claimed_but_lagging_progress_does_not_restart_watching(
+    window,
+    monkeypatch,
+) -> None:
+    session = _monitored_running_session(window, monkeypatch)
+    session.controller.on_watch_completed(("daily",), True)
+    assert not session.controller.is_running
+    group = DiscoveredTaskGroup("今日任务", ("daily",), active=True)
+
+    window._apply_automatic_account_check(
+        _current_check(session, group, [TaskProgress("daily", "观看", 3, 50, 60)])
+    )
+
+    assert session.controller.starts == 1
+    assert "全部领取" in session.automation_status_text
+
+
+def test_monitoring_restarts_watching_only_for_a_new_task(window, monkeypatch) -> None:
+    session = _monitored_running_session(window, monkeypatch, task_ids="old")
+    session.controller.on_watch_completed(("old",), True)
+    assert not session.controller.is_running
+    old_group = DiscoveredTaskGroup("旧任务", ("old",), active=True)
+
+    window._apply_automatic_account_check(
+        _current_check(session, old_group, [TaskProgress("old", "旧", 3, 60, 60)])
+    )
+    assert session.controller.starts == 1
+
+    new_group = DiscoveredTaskGroup("新任务", ("new",), active=True)
+    window._apply_automatic_account_check(
+        _current_check(session, new_group, [TaskProgress("new", "新", 0, 0, 60)])
+    )
+
+    assert session.controller.starts == 2
+    assert session.controller.is_running
+    assert session.run_owner == RunOwner.AUTO
+    assert session.controller.configs[-1].task_ids == ["new"]
+    assert not session.completion_auto_stop_bypass
+
+    # The new task's completion stops this automatic run again.
+    session.controller.on_watch_completed(("new",), False)
+    assert not session.controller.is_running
+    assert session.session_id in window._automatic_mining_session_ids
+
+
+def test_failed_background_checks_back_off_and_leave_watching_alone(
+    window,
+    monkeypatch,
+) -> None:
+    clock = [30_000.0]
+    monkeypatch.setattr(main_window_module, "time", lambda: clock[0])
+    session = _monitored_running_session(window, monkeypatch)
+
+    delays = []
+    for _ in range(4):
+        window._apply_automatic_account_check(
+            AutomaticAccountCheckResult(
+                session_id=session.session_id,
+                selection=ScheduledTaskSelection(None, "none", 15 * 60),
+                generation=session.configuration_generation,
+                error="synthetic timeout",
+            )
+        )
+        delays.append(session.next_automatic_check_at - clock[0])
+
+    assert delays == [120, 300, 900, 900]
+    assert session.automation_state == AutomationState.COOLDOWN
+    assert session.controller.is_running
+    assert session.session_id in window._automatic_mining_session_ids
+    assert "自动重试" in session.automation_status_text
+
+    group = DiscoveredTaskGroup("今日任务", ("daily",), active=True)
+    window._apply_automatic_account_check(
+        _current_check(session, group, [TaskProgress("daily", "观看", 0, 10, 60)])
+    )
+    assert session.automatic_check_failures == 0
+    assert session.controller.is_running
+
+
+def test_background_check_without_tasks_waits_instead_of_staying_checking(
+    window,
+) -> None:
+    session = window._active_session
+    window._automatic_mining_session_ids.add(session.session_id)
+    session.automatic_check_inflight = True
+    session.automation_state = AutomationState.CHECKING
+
+    window._apply_automatic_account_check(
+        AutomaticAccountCheckResult(
+            session_id=session.session_id,
+            selection=ScheduledTaskSelection(None, "none", 15 * 60),
+            generation=session.configuration_generation,
+        )
+    )
+
+    assert session.automation_state == AutomationState.WAITING_TASK
+    assert "暂未发现" in session.automation_status_text
+    assert window.runtime_state_label.text() == "持续监测任务中"
+
+
+def test_background_claims_after_watch_end_retry_and_notify(
+    window,
+    monkeypatch,
+) -> None:
+    session = window._active_session
+    session.configuration_generation = 3
+    group = DiscoveredTaskGroup("今日任务", ("parent",), True)
+    first = TaskCheckpointProgress("first", "60分钟", 2, 60, 60, "头像框", 1)
+    second = TaskCheckpointProgress("second", "120分钟", 2, 120, 120, "喷漆", 1)
+    progress = TaskProgress("parent", "观看直播", 2, 120, 120, [first, second])
+    notices: list[tuple[str, str]] = []
+    captured = []
+
+    class FakeClient:
+        async def get_task_progress(self, task_ids):
+            return [progress]
+
+        async def get_live_room_info(self, room_id):
+            return SimpleNamespace(live_status=1)
+
+        async def receive_all_mission_rewards(self, task_ids):
+            return [
+                SimpleNamespace(task_id="first", success=True),
+                SimpleNamespace(task_id="second", success=False),
+            ]
+
+        async def close(self):
+            pass
+
+    class FakeNotifier:
+        def __init__(self, urls):
+            assert urls == ["tgram://synthetic/1"]
+
+        def notify(self, *, title, body):
+            notices.append((title, body))
+            return True
+
+    monkeypatch.setattr(main_window_module, "BilibiliClient", lambda _: FakeClient())
+    monkeypatch.setattr(main_window_module, "MultiPlatformNotifier", FakeNotifier)
+    monkeypatch.setattr(window, "_automatic_discovery_service", SimpleNamespace(
+        discover=lambda *args, **kwargs: SimpleNamespace(groups=(group,), message=""),
+    ))
+    monkeypatch.setattr(window, "_post_ui_task", lambda callback, result: captured.append(result))
+    window._automatic_mining_session_ids.add(session.session_id)
+
+    window._run_automatic_account_check(
+        session.session_id,
+        3,
+        "synthetic",
+        123,
+        False,
+        notify_urls=("tgram://synthetic/1",),
+        account_label="测试账号",
+        room_ids=(123,),
+    )
+
+    result = captured[0]
+    assert result.claim_attempted == 2
+    assert result.claimed_ids == ("first",)
+    assert len(notices) == 1
+    assert notices[0][0] == "Bilibili 掉宝奖励已领取"
+    assert "60分钟" in notices[0][1] and "120分钟" not in notices[0][1]
+
+    monkeypatch.setattr(main_window_module, "time", lambda: 40_000.0)
+    window._apply_automatic_account_check(result)
+    assert session.background_claim_failures == 1
+    assert session.next_automatic_check_at == 40_000.0 + 60
+    assert session.task_phase == main_window_module.TaskPhase.COMPLETED
+    assert session.controller.is_running is False
+
+
+def test_stop_disarms_monitoring_so_inflight_check_cannot_restart(
+    window,
+    monkeypatch,
+) -> None:
+    session = _monitored_running_session(window, monkeypatch)
+    window.toggle_run_scope()
+    assert not session.controller.is_running
+    assert window._automatic_mining_session_ids == set()
+    assert window.runtime_state_label.text() == "未运行"
+    assert "后台检测" not in window.discovery_status_label.text()
+
+    group = DiscoveredTaskGroup("今日任务", ("daily",), active=True)
+    window._apply_automatic_account_check(
+        _current_check(session, group, [TaskProgress("daily", "观看", 0, 10, 60)])
+    )
+
+    assert session.controller.starts == 1
+    assert session.automation_state == AutomationState.OFF
+
+
+def test_tray_stop_all_also_disarms_background_monitoring(window, monkeypatch) -> None:
+    session = _monitored_running_session(window, monkeypatch)
+    idle = window._register_account_session(AccountWorkspace.temporary_account())
+    window._automatic_mining_session_ids.add(idle.session_id)
+
+    window.stop_all()
+
+    assert not session.controller.is_running
+    assert window._automatic_mining_session_ids == set()
+
+
+def test_background_account_completion_leaves_active_account_untouched(
+    window,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(window, "_schedule_task_refresh", lambda: None)
+    monkeypatch.setattr(window, "_automatic_mining_tick", lambda: None)
+    monkeypatch.setattr(
+        window, "_post_ui_task", lambda callback, *args: callback(*args)
+    )
+    first = window._active_session
+    first.controller = _FakeWorkerController()
+    first.cookie = "DedeUserID=10001; SESSDATA=one"
+    first.login_state = LoginState.VALID
+    first.rooms_text = "111"
+    first.task_ids_text = "first-task"
+    window._restore_active_session()
+    window.toggle_run_scope()
+    window.new_temporary_account()
+    second = window._active_session
+    second.controller = _FakeWorkerController()
+    second.cookie = "DedeUserID=10002; SESSDATA=two"
+    second.login_state = LoginState.VALID
+    second.rooms_text = "222"
+    second.task_ids_text = "second-task"
+    window._restore_active_session()
+    window.toggle_run_scope()
+    window._activate_account_session(first.session_id, remember_saved=False)
+
+    second.controller.on_watch_completed(("second-task",), False)
+
+    assert not second.controller.is_running
+    assert first.controller.is_running
+    assert window._automatic_mining_session_ids == {
+        first.session_id,
+        second.session_id,
+    }
+    assert window.cookie_profile_combo.currentData() == first.session_id
+    assert window.cookie_edit.text() == first.cookie
+    labels = [
+        window.cookie_profile_combo.itemText(index)
+        for index in range(window.cookie_profile_combo.count())
+    ]
+    assert any("UID 10002" in label and "监测中" in label for label in labels)
+
+
+# Regression coverage from the independent program audit.
+@pytest.mark.parametrize('change', ['configuration', 'disable_monitoring', 'stop_then_rearm', 'replace_session', 'runtime_started_during_query'])
+def test_obsolete_background_check_does_not_claim(window, monkeypatch, change):
+    session = window._active_session
+    window._automatic_mining_session_ids.add(session.session_id)
+    claims = []
+    group = DiscoveredTaskGroup('Synthetic old task', ('old-task',), True)
+
+    class Client:
+        async def get_task_progress(self, task_ids):
+            assert task_ids == ['old-task']
+            if change == 'configuration':
+                session.configuration_generation += 1
+                session.task_ids_text = 'replacement-task'
+            elif change == 'disable_monitoring':
+                window._automatic_mining_session_ids.discard(session.session_id)
+            elif change == 'stop_then_rearm':
+                window._stop_continuous_scope((session,), disable_monitoring=True)
+                window._automatic_mining_session_ids.add(session.session_id)
+            elif change == 'replace_session':
+                window._account_sessions[session.session_id] = replace(session)
+            elif change == 'runtime_started_during_query':
+                session.controller = _FakeWorkerController()
+                session.controller.is_running = True
+            return [TaskProgress('old-task', 'Synthetic task', 2, 60, 60)]
+
+        async def get_live_room_info(self, room_id):
+            return SimpleNamespace(live_status=1)
+
+        async def receive_all_mission_rewards(self, task_ids):
+            claims.extend(task_ids)
+            return []
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(main_window_module, 'BilibiliClient', lambda _: Client())
+    monkeypatch.setattr(window, '_automatic_discovery_service', SimpleNamespace(
+        discover=lambda *args, **kwargs: SimpleNamespace(groups=(group,), message=''),
+    ))
+    monkeypatch.setattr(window, '_post_ui_task', lambda *args: None)
+    window._run_automatic_account_check(
+        session.session_id, session.configuration_generation, 'synthetic', 123, False,
+    )
+    assert claims == []
+
+
+def test_tray_stop_all_disarms_idle_monitored_accounts(window):
+    first = window._active_session
+    window.new_temporary_account()
+    second = window._active_session
+    window._automatic_mining_session_ids.update((first.session_id, second.session_id))
+    first.automatic_check_inflight = True
+
+    window.stop_all()
+
+    assert not window._automatic_mining_session_ids
+
+
+@pytest.mark.parametrize("next_id", ["new-task", "old-task"])
+def test_future_task_does_not_reuse_previous_task_snapshot(window, next_id):
+    session=window._active_session
+    window._automatic_mining_session_ids.add(session.session_id)
+    session.task_ids_text="old-task"
+    old=TaskSnapshot(progresses=(TaskProgress("old-task","Old completed reward",3,60,60),))
+    window._apply_session_task_snapshot(session.session_id,old)
+    group=DiscoveredTaskGroup("Tomorrow",(next_id,),False)
+    window._apply_automatic_account_check(AutomaticAccountCheckResult(
+        session_id=session.session_id,
+        generation=session.configuration_generation,
+        selection=ScheduledTaskSelection(group,"future",900),
+    ))
+    assert session.task_ids_text==next_id
+    assert not session.latest_task_snapshot.progresses
+    assert "Old completed reward" not in " ".join(window.task_table.item(row,0).text() for row in range(window.task_table.rowCount()) if window.task_table.item(row,0))

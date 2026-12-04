@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import os
-import re
 import shutil
 import sys
+
+from bilibili_drops_miner.utils import extract_room_id_from_live_url as extract_room_id_from_live_url
 
 
 def find_browser(name: str) -> bool:
@@ -154,24 +155,3 @@ def browser_try_order(preferred: str | None) -> tuple[str, ...]:
     if default in available:
         return (default, *[item for item in available if item != default])
     return tuple(available)
-
-
-def extract_room_id_from_live_url(text: str) -> int | None:
-    if not text:
-        return None
-    for pattern in (
-        r"https?://live\.bilibili\.com/blanc/(\d+)",
-        r"https?://live\.bilibili\.com/(\d+)",
-        r"live\.bilibili\.com/blanc/(\d+)",
-        r"live\.bilibili\.com/(\d+)",
-    ):
-        match = re.search(pattern, text)
-        if not match:
-            continue
-        try:
-            room_id = int(match.group(1))
-        except Exception:
-            continue
-        if room_id > 0:
-            return room_id
-    return None

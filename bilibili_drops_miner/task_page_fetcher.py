@@ -17,6 +17,7 @@ from bilibili_drops_miner.utils import (
 LOGGER = logging.getLogger(__name__)
 MAX_PAGES = 3
 MAX_REQUESTS = 6
+MAX_PAGE_BYTES = 16 * 1024 * 1024
 RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
 WEB_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -58,7 +59,7 @@ def _room_identifier(value) -> int | None:
     try:
         room_id = int(value)
         return room_id if room_id > 0 else None
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return None
 
 
@@ -152,7 +153,7 @@ def _activity_links(page_html: str, base_url: str, room_ids: set[int]) -> list[s
     parser.feed(page_html)
     candidates.extend(parser.links)
 
-    links: list[str] = []
+    links: dict[str, None] = {}
     for candidate in candidates:
         url = _trusted_url(candidate, base_url)
         if url and urlsplit(url).path.startswith(
@@ -160,12 +161,20 @@ def _activity_links(page_html: str, base_url: str, room_ids: set[int]) -> list[s
         ):
             if not _matches_room(url, room_ids):
                 continue
-            if url not in links:
-                links.append(url)
-    return links
+            links[url] = None
+    return list(links)
 
 
 def fetch_task_page(room_id: int, cookie: str, timeout_seconds: float) -> str:
+    """Return the matching HTML for callers that need the source page."""
+    return _read_task_page(room_id, cookie, timeout_seconds)[0]
+
+
+def fetch_task_groups(room_id: int, cookie: str, timeout_seconds: float) -> list[dict]:
+    return _read_task_page(room_id, cookie, timeout_seconds)[1]
+
+
+def _read_task_page(room_id: int, cookie: str, timeout_seconds: float) -> tuple[str, list[dict]]:
     """Read published task data, including linked activity pages, before rendering.
 
     A session reuses connections, retries a transient failure once per URL, and
@@ -190,7 +199,7 @@ def fetch_task_page(room_id: int, cookie: str, timeout_seconds: float) -> str:
         follow_redirects=False,
     ) as client:
 
-        def get_page(url: str, referer: str) -> httpx.Response | None:
+        def get_page(url: str, referer: str) -> tuple[str, str] | None:
             nonlocal request_count
             retries = 0
             retried_anonymously = False
@@ -211,21 +220,13 @@ def fetch_task_page(room_id: int, cookie: str, timeout_seconds: float) -> str:
                         if time.monotonic() >= deadline:
                             return None
                         if response.status_code == 200:
-                            if response.is_stream_consumed:
-                                return response
                             content = bytearray()
-                            for chunk in response.iter_raw():
-                                if time.monotonic() >= deadline:
+                            for chunk in response.iter_bytes():
+                                if (time.monotonic() >= deadline
+                                        or len(content) + len(chunk) > MAX_PAGE_BYTES):
                                     return None
                                 content.extend(chunk)
-                            if time.monotonic() >= deadline:
-                                return None
-                            return httpx.Response(
-                                200,
-                                headers=response.headers,
-                                content=bytes(content),
-                                request=response.request,
-                            )
+                            return str(response.url), content.decode("utf-8", errors="replace")
                 except (
                     httpx.TimeoutException,
                     httpx.NetworkError,
@@ -285,19 +286,21 @@ def fetch_task_page(room_id: int, cookie: str, timeout_seconds: float) -> str:
                 continue
             visited.add(url)
             page_count += 1
-            response = get_page(url, referer)
-            if response is None:
+            page = get_page(url, referer)
+            if page is None:
                 continue
-            visited.add(str(response.url))
-            page_html = response.content.decode("utf-8", errors="replace")
+            final_url, page_html = page
+            visited.add(final_url)
+            if time.monotonic() >= deadline:
+                break
             groups = extract_bili_live_task_groups(page_html)
             if time.monotonic() >= deadline:
                 break
             if groups:
-                return page_html
+                return page_html, groups
             pending.extend(
-                (link, str(response.url))
-                for link in _activity_links(page_html, str(response.url), room_ids)
+                (link, final_url)
+                for link in _activity_links(page_html, final_url, room_ids)
                 if link not in visited
             )
-    return ""
+    return "", []

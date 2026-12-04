@@ -124,6 +124,69 @@ def test_rewards_settled_callback_runs_once_after_completion_notification() -> N
     asyncio.run(scenario())
 
 
+def test_runtime_claims_ready_rewards_from_every_event_day() -> None:
+    class MultiDayClient:
+        def __init__(self) -> None:
+            self.reward_calls: list[list[str]] = []
+
+        async def get_task_progress(self, task_ids):
+            assert task_ids == ["day1", "day3"]
+            return [
+                TaskProgress(
+                    "day1",
+                    "DAY1 观赛",
+                    1,
+                    120,
+                    240,
+                    [TaskCheckpointProgress("day1-ready", "120 分钟", 2, 120, 120)],
+                ),
+                TaskProgress(
+                    "day3",
+                    "DAY3 观赛",
+                    1,
+                    30,
+                    120,
+                    [TaskCheckpointProgress("day3-ready", "30 分钟", 2, 30, 30)],
+                ),
+            ]
+
+        async def receive_all_mission_rewards(self, task_ids):
+            self.reward_calls.append(list(task_ids))
+            return [
+                MissionRewardClaimResult(
+                    task_id=task_id,
+                    task_name="观赛",
+                    reward_name="奖励",
+                    status=6,
+                    message="领取成功",
+                    success=True,
+                    skipped=False,
+                )
+                for task_id in task_ids
+            ]
+
+    async def scenario() -> None:
+        client = MultiDayClient()
+        monitor = AccountTaskMonitor(
+            client=client,
+            notifier=FakeNotifier(),
+            config=MinerConfig(
+                "cookie",
+                [1],
+                task_ids=["day1", "day3"],
+            ),
+        )
+        task = asyncio.create_task(monitor.run())
+        while not client.reward_calls:
+            await asyncio.sleep(0)
+        await monitor.stop()
+        await task
+
+        assert client.reward_calls == [["day1-ready", "day3-ready"]]
+
+    asyncio.run(scenario())
+
+
 def test_successful_claim_retry_sends_follow_up_status() -> None:
     class RetryClient(FakeClient):
         async def receive_all_mission_rewards(self, task_ids):
@@ -294,3 +357,90 @@ def test_failed_auto_claim_enters_cooldown_instead_of_retrying_each_poll() -> No
         ] == 1
 
     asyncio.run(scenario())
+
+
+class FailingClaimClient(FakeClient):
+    async def receive_all_mission_rewards(self, task_ids):
+        self.reward_calls.append(list(task_ids))
+        return [
+            MissionRewardClaimResult(
+                task_id=task_id,
+                task_name="任务",
+                reward_name="奖励",
+                status=0,
+                message="不满足领取条件",
+                success=False,
+                skipped=False,
+            )
+            for task_id in task_ids
+        ]
+
+
+def test_full_watch_progress_is_reported_even_when_reward_claim_fails() -> None:
+    async def scenario() -> None:
+        client = FailingClaimClient()
+        notifier = FakeNotifier()
+        settled: list[tuple[str, ...]] = []
+        completed: list[tuple[tuple[str, ...], bool, int]] = []
+        done = asyncio.Event()
+
+        def on_watch_completed(task_ids, rewards_settled) -> None:
+            completed.append((task_ids, rewards_settled, notifier.calls))
+            done.set()
+
+        monitor = AccountTaskMonitor(
+            client=client,
+            notifier=notifier,
+            config=MinerConfig("cookie", [1], task_ids=["a"]),
+            on_rewards_settled=settled.append,
+            on_watch_completed=on_watch_completed,
+        )
+        task = asyncio.create_task(monitor.run())
+        await asyncio.wait_for(done.wait(), timeout=1)
+        monitor.request_refresh()
+        while client.poll_count < 2:
+            await asyncio.sleep(0)
+        await monitor.stop()
+        await task
+
+        # The claim was attempted and its failure notified before the
+        # completion callback; the callback fires once and never claims
+        # that rewards were received.
+        assert client.reward_calls == [["a"]]
+        assert completed == [(("a",), False, 1)]
+        assert "奖励领取失败，将自动重试" in notifier.messages[0][1]
+        assert settled == []
+
+    asyncio.run(scenario())
+
+
+def test_watch_completion_requires_every_node_and_resets_per_task_set() -> None:
+    completed: list[tuple[tuple[str, ...], bool]] = []
+    monitor = AccountTaskMonitor(
+        client=FakeClient(),
+        notifier=FakeNotifier(),
+        config=MinerConfig("cookie", [1], task_ids=["a", "b"]),
+        on_watch_completed=lambda ids, settled: completed.append((ids, settled)),
+    )
+    partial = [
+        TaskProgress("a", "a", 2, 60, 60),
+        TaskProgress("b", "b", 0, 30, 60),
+    ]
+    monitor._notify_watch_completed(partial, generation=monitor.task_generation)
+    monitor._notify_watch_completed(partial[:1], generation=monitor.task_generation)
+    assert completed == []
+
+    finished = [
+        TaskProgress("a", "a", 3, 60, 60),
+        TaskProgress("b", "b", 2, 60, 60),
+    ]
+    old_generation = monitor.task_generation
+    monitor._notify_watch_completed(finished, generation=old_generation)
+    monitor._notify_watch_completed(finished, generation=old_generation)
+    assert completed == [(("a", "b"), False)]
+
+    monitor.update_task_ids(["c"])
+    monitor._notify_watch_completed(finished, generation=old_generation)
+    claimed = [TaskProgress("c", "c", 3, 60, 60)]
+    monitor._notify_watch_completed(claimed, generation=monitor.task_generation)
+    assert completed == [(("a", "b"), False), (("c",), True)]

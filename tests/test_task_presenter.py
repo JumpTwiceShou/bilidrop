@@ -59,10 +59,8 @@ def test_table_rows_expand_all_tasks_and_reward_checkpoints() -> None:
         ]
     )
 
-    assert [row.progress_id for row in rows] == ["60", "120", "share"]
-    assert rows[0].is_claimed
-    assert rows[1].is_completed
-    assert rows[1].is_claimable
-    assert not rows[1].is_claimed
-    assert rows[1].reward_text == "喷漆 × 2"
-    assert rows[2].label == "分享直播间"
+    assert [row.progress_id for row in rows] == ["120", "share", "60"]
+    assert rows[0].is_completed and rows[0].is_claimable
+    assert rows[0].reward_text == "喷漆 × 2"
+    assert rows[1].label == "分享直播间"
+    assert rows[2].is_claimed

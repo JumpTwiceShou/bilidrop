@@ -47,18 +47,20 @@ class WorkerController:
         on_health: Callable[[RuntimeHealth], None] | None = None,
         on_task_snapshot: Callable[[TaskSnapshot], None] | None = None,
         on_rewards_settled: Callable[[tuple[str, ...]], None] | None = None,
+        on_watch_completed: Callable[[tuple[str, ...], bool], None] | None = None,
         request_coordinator: AccountRequestCoordinator | None = None,
     ) -> bool:
-        self.stop_signal_set = False
-        self._reset_stop_state()
         if self.is_running:
             return False
+        self.stop_signal_set = False
+        self._reset_stop_state()
 
         self.miner = BilibiliWatchTimeMiner(
             config,
             on_health=on_health,
             on_task_snapshot=on_task_snapshot,
             on_rewards_settled=on_rewards_settled,
+            on_watch_completed=on_watch_completed,
             request_coordinator=request_coordinator,
         )
 
@@ -155,6 +157,11 @@ class WorkerController:
         if self.miner is None:
             return False
         return self.miner.set_target_sessions_per_room(target)
+
+    def boost_automatic_concurrency(self, reason: str = "") -> bool:
+        if self.miner is None:
+            return False
+        return self.miner.boost_automatic_concurrency(reason)
 
     def force_fixed_sessions_per_room(self, target: int) -> bool:
         if self.miner is None:

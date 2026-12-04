@@ -145,63 +145,18 @@ def main() -> None:
 
     # 发布包使用 notifier.py 里的轻量内置通知，避免把 Apprise 的全量插件
     # 都塞进包里。源码环境仍可通过 Apprise 回退支持更多通知渠道。
-    unused_optional_excludes = [
-        "--exclude-module",
-        "IPython",
-        "--exclude-module",
-        "jedi",
-        "--exclude-module",
-        "jinja2",
-        "--exclude-module",
-        "matplotlib",
-        "--exclude-module",
-        "numpy",
-        "--exclude-module",
-        "PIL",
-        "--exclude-module",
-        "prompt_toolkit",
-        "--exclude-module",
-        "pygments",
-        "--exclude-module",
-        "tkinter",
-        "--exclude-module",
-        "traitlets",
-        "--exclude-module",
-        "pytest",
-        "--exclude-module",
-        "_pytest",
-    ]
-    common_extra_args = unused_optional_excludes + ["--exclude-module", "apprise"]
-
-    icon_png = Path("assets/bilibili.png")
-    icon_ico = Path("assets/bilibili.ico")
-    tray_icon_png = Path("assets/bilibili-tray.png")
-    tray_icon_ico = Path("assets/bilibili-tray.ico")
-    gui_extra_args = common_extra_args + [
-        "--icon",
-        str(icon_ico),
-        "--add-data",
-        f"{icon_png}{os.pathsep}assets",
-        "--add-data",
-        f"{tray_icon_png}{os.pathsep}assets",
-        "--add-data",
-        f"{tray_icon_ico}{os.pathsep}assets",
-        # Selenium 4 lazy-loads browser classes. Include only the two browsers
-        # this Windows GUI actually supports; the Selenium hook still carries
-        # its required manager binary/data files.
-        "--hidden-import",
-        "selenium.webdriver.chrome.webdriver",
-        "--hidden-import",
-        "selenium.webdriver.chrome.options",
-        "--hidden-import",
-        "selenium.webdriver.chrome.service",
-        "--hidden-import",
-        "selenium.webdriver.edge.webdriver",
-        "--hidden-import",
-        "selenium.webdriver.edge.options",
-        "--hidden-import",
-        "selenium.webdriver.edge.service",
-    ]
+    excluded_modules = (
+        "IPython", "jedi", "jinja2", "matplotlib", "numpy", "PIL", "prompt_toolkit",
+        "pygments", "tkinter", "traitlets", "pytest", "_pytest", "apprise",
+    )
+    common_extra_args = [f"--exclude-module={module}" for module in excluded_modules]
+    gui_extra_args = [*common_extra_args, "--icon=assets/bilibili.ico"]
+    for name in ("bilibili.png", "bilibili-tray.png", "bilibili-tray.ico"):
+        gui_extra_args.append(f"--add-data=assets/{name}{os.pathsep}assets")
+    # Selenium imports its browser classes lazily.
+    for browser in ("chrome", "edge"):
+        for module in ("webdriver", "options", "service"):
+            gui_extra_args.append(f"--hidden-import=selenium.webdriver.{browser}.{module}")
 
     if args.target in ("gui", "all"):
         build(
@@ -220,7 +175,7 @@ def main() -> None:
             "bilibili.py",
             cli_name,
             onefile=onefile,
-            clean=False,  # 避免第二个目标再次清缓存
+            clean=args.clean and args.target == "cli",
             noupx=True,
             debug=args.debug,
             extra_args=common_extra_args,

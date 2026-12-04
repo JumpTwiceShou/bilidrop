@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from time import time
 
-from bilibili_drops_miner.client_parts.models import TaskProgress
+from bilibili_drops_miner.client_parts.models import TaskCheckpointProgress, TaskProgress
 
 
 class ApplicationState(str, Enum):
@@ -48,6 +49,8 @@ class DiscoveredTaskGroup:
     active: bool = False
     start_at: datetime | None = None
     end_at: datetime | None = None
+    calendar_only: bool = False
+    daily_timer_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,13 +86,46 @@ class TaskSnapshot:
     refreshed_at: float = field(default_factory=time)
     error: str = ""
 
+    def reward_units(self) -> Iterator[TaskCheckpointProgress | TaskProgress]:
+        for task in self.progresses:
+            yield from task.check_points or (task,)
+
     @property
     def completed_count(self) -> int:
-        completed = 0
-        for item in self.progresses:
-            checkpoints = item.check_points or []
-            if checkpoints:
-                completed += sum(1 for point in checkpoints if point.is_completed)
-            elif item.is_completed:
-                completed += 1
-        return completed
+        return sum(unit.is_completed for unit in self.reward_units())
+
+
+@dataclass(frozen=True, slots=True)
+class CompletionUnit:
+    marker_id: str
+    claim_task_id: str
+    task: TaskProgress
+    progress: TaskCheckpointProgress | TaskProgress
+
+
+def reward_nodes(progresses: Iterable[TaskProgress]) -> Iterator[CompletionUnit]:
+    """Resolve identifiers across the whole response, including incomplete siblings."""
+    entries = []
+    seen = set()
+    duplicates = set()
+    for task in progresses:
+        for index, progress in enumerate(task.check_points or (task,), 1):
+            if isinstance(progress, TaskCheckpointProgress):
+                sid = progress.sid.strip()
+                marker = f"checkpoint:{sid}" if sid else f"unnamed:{index}"
+                claim_id = sid or (task.task_id if len(task.check_points) == 1 else "")
+            else:
+                marker, claim_id = "task", task.task_id
+            if claim_id in seen:
+                duplicates.add(claim_id)
+            seen.add(claim_id)
+            entries.append((task, progress, index, marker, claim_id))
+
+    for task, progress, index, marker, claim_id in entries:
+        if claim_id and claim_id in duplicates:
+            marker, claim_id = f"duplicate:{index}", ""
+        yield CompletionUnit(f"{task.task_id}:{marker}", claim_id, task, progress)
+
+
+def completed_units(progresses: Iterable[TaskProgress]) -> Iterator[CompletionUnit]:
+    return (unit for unit in reward_nodes(progresses) if unit.progress.is_completed)

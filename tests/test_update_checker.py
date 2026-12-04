@@ -5,8 +5,8 @@ from bilibili_drops_miner.gui_parts.update_checker import (
 )
 
 
-def test_application_version_is_v2_1_1() -> None:
-    assert APP_VERSION == "v2.1.1"
+def test_application_version_is_v2_1_2() -> None:
+    assert APP_VERSION == "v2.1.2"
     assert should_check_update(APP_VERSION, UPDATE_CHANNEL)
 
 

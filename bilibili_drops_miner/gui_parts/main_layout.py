@@ -418,12 +418,12 @@ def build_main_window_layout(
     connection_layout.addLayout(connection_fields)
     concurrency_mode_combo = QComboBox()
     concurrency_mode_combo.addItem(
-        "自动调节（追赶 16，3 分钟检测后 2）", "automatic"
+        "自动调节（追赶 16，空闲保持 1）", "automatic"
     )
     concurrency_mode_combo.addItem("固定并发", "fixed")
     concurrency_mode_combo.setToolTip(
-        "自动模式先用 16 个心跳会话；3 分钟进度增量不足 16 时降为 2 个，"
-        "并保持到下一组新任务。后台检测到初始进度为 0 的新任务直接使用 2 个。"
+        "自动模式先用 16 个心跳会话；3 分钟进度增量不足 16 时降为 1 个。"
+        "检测到计时增加、新奖励或下一组任务后重新追赶。"
     )
     connection_layout.addWidget(
         _field_widget("并发模式", concurrency_mode_combo)
@@ -654,29 +654,3 @@ def _field_widget(title: str, control: QWidget) -> QWidget:
     control.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
     layout.addWidget(control)
     return field
-
-
-def _runtime_action_group(
-    title: str,
-    primary: QPushButton,
-    secondary: QPushButton,
-) -> QWidget:
-    group = QFrame()
-    group.setObjectName("runtimeActionGroup")
-    group.setStyleSheet(
-        "QFrame#runtimeActionGroup{background:#20242d;border:1px solid #323845;"
-        "border-radius:8px;}"
-    )
-    layout = QVBoxLayout(group)
-    layout.setContentsMargins(10, 8, 10, 10)
-    layout.setSpacing(7)
-    label = QLabel(title)
-    label.setAlignment(Qt.AlignCenter)
-    label.setStyleSheet("color:#aeb6c5;font-size:9pt;")
-    layout.addWidget(label)
-    buttons = QHBoxLayout()
-    buttons.setSpacing(6)
-    buttons.addWidget(primary, 1)
-    buttons.addWidget(secondary, 1)
-    layout.addLayout(buttons)
-    return group

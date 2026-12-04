@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -483,7 +484,7 @@ class BilibiliClient:
             next_seq=next_seq,
         )
 
-    async def get_task_progress(self, task_ids: list[str]) -> list[TaskProgress]:
+    async def get_task_progress(self, task_ids: list[str], *, allow_missing: bool = False) -> list[TaskProgress]:
         normalized_ids = normalize_task_ids(task_ids)
         if not normalized_ids:
             return []
@@ -508,8 +509,9 @@ class BilibiliClient:
         progresses = parse_task_progress_payload(payload)
         returned_ids = [task.task_id for task in progresses]
         if (
-            len(returned_ids) != len(normalized_ids)
-            or set(returned_ids) != set(normalized_ids)
+            len(returned_ids) != len(set(returned_ids))
+            or not set(returned_ids).issubset(normalized_ids)
+            or (not allow_missing and len(returned_ids) != len(normalized_ids))
         ):
             raise ValueError("任务进度响应不完整或任务 ID 不匹配，请稍后重试")
         return progresses
@@ -537,7 +539,7 @@ class BilibiliClient:
         return parse_mission_reward_info(payload, normalized_id=normalized_id)
 
     async def receive_mission_reward(
-        self, info: MissionRewardInfo
+        self, info: MissionRewardInfo, *, can_claim: Callable[[], bool] | None = None,
     ) -> MissionRewardClaimResult:
         skipped_result = skipped_reward_claim_result(info)
         if skipped_result is not None:
@@ -551,6 +553,8 @@ class BilibiliClient:
         for attempt, delay in enumerate(MISSION_RETRY_DELAYS, start=1):
             if delay > 0:
                 await asyncio.sleep(delay)
+            if can_claim is not None and not can_claim():
+                return failed_reward_claim_result(info.task_id, RuntimeError("领奖请求已过期"))
             payload = await self._signed_post_form_json(
                 "https://api.bilibili.com/x/activity_components/mission/receive",
                 {},
@@ -571,14 +575,22 @@ class BilibiliClient:
         return reward_claim_result_from_payload(info, payload)
 
     async def receive_all_mission_rewards(
-        self, task_ids: list[str]
+        self, task_ids: list[str], *, can_claim: Callable[[], bool] | None = None,
     ) -> list[MissionRewardClaimResult]:
         normalized_ids = normalize_task_ids(task_ids)
         results: list[MissionRewardClaimResult] = []
         for index, task_id in enumerate(normalized_ids):
+            if can_claim is not None and not can_claim():
+                break
             try:
                 info = await self.get_mission_reward_info(task_id)
-                results.append(await self.receive_mission_reward(info))
+                if can_claim is None:
+                    result = await self.receive_mission_reward(info)
+                elif can_claim():
+                    result = await self.receive_mission_reward(info, can_claim=can_claim)
+                else:
+                    break
+                results.append(result)
             except Exception as exc:
                 results.append(failed_reward_claim_result(task_id, exc))
             if index < len(normalized_ids) - 1:

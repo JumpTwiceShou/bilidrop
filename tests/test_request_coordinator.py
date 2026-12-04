@@ -52,3 +52,37 @@ def test_rate_limit_detection_accepts_chinese_and_english_messages() -> None:
     assert looks_rate_limited("查询领奖信息触发限频")
     assert looks_rate_limited("Too Many Requests")
     assert not looks_rate_limited("network timeout")
+import threading
+
+
+
+def test_identical_permit_values_from_another_account_cannot_release_a_group():
+    first, second = AccountRequestCoordinator(), AccountRequestCoordinator()
+    permit = first.try_begin("refresh", group="tasks")
+    foreign = second.try_begin("refresh", group="tasks")
+    assert permit == foreign
+    first.finish(foreign)
+    assert first.is_active("tasks")
+    assert first.acquire("claim", group="tasks", timeout_seconds=0) is None
+    first.finish(permit)
+    assert first.acquire("claim", group="tasks", timeout_seconds=0)
+
+
+def test_waiting_request_wakes_after_finish_and_observes_cooldown():
+    coordinator = AccountRequestCoordinator()
+    first = coordinator.try_begin("first", group="tasks")
+    started = threading.Event()
+    results = []
+
+    def wait():
+        started.set()
+        results.append(coordinator.acquire("second", group="tasks", timeout_seconds=2))
+
+    thread = threading.Thread(target=wait)
+    thread.start()
+    assert started.wait(1)
+    coordinator.finish(first, cooldown_seconds=0.02)
+    thread.join(3)
+    assert not thread.is_alive()
+    assert results[0].operation == "second"
+    assert coordinator.cooldown_remaining("tasks") == 0

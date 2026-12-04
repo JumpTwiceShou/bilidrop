@@ -60,6 +60,18 @@ concurrency overrides are deliberately not persisted.
 
 The account task monitor attempts reward claiming once for every newly completed task and
 retries failed claims on later polls. The GUI's manual claim action remains a recovery path.
+Once every reward node's watch progress is full (or already claimed) for the current task
+generation, the monitor reports `on_watch_completed` after that poll's claim attempt and
+completion notification. The GUI then closes the watch runtime even when some claims failed;
+background monitoring takes over claim retries (1/5/15 minute backoff, capped by the regular
+schedule) and sends a follow-up notification when a retry succeeds. The background check also
+stops a finished runtime itself, covering lost or deferred callbacks. Only an explicit user
+confirmation to keep watching a task set already finished today suppresses this shutdown, and
+only for that task set.
+
+The primary Start action arms background monitoring for the selected scope; Stop (and the tray
+"stop all") ends both watching and monitoring, so a pending background result cannot restart a
+stopped account. Monitoring state is never restored on application launch.
 Advanced settings and the live log viewer are hosted in a modeless secondary window so the
 main monitoring surface stays compact while logs continue updating.
 
@@ -105,7 +117,50 @@ to the batch. Results are associated by task ID; ambiguous checkpoints cannot be
 marked claimed by positional inference. Final-claim UI callbacks also verify the
 task set and runtime identity before stopping a completed run.
 
+Background checks capture the account workspace, configuration generation and monitoring
+generation. They revalidate these after acquiring the account permit and immediately before
+claiming; a newly running watch runtime owns claims exclusively. Stopping and rearming
+monitoring advances its generation, so old checks cannot act for the new monitoring period.
+Future-task transitions clear the previous task snapshot rather than showing stale rewards.
+
 Profile parsing is read-only. Built-in credential stores commit account credentials
 and profile metadata as one batch; the Windows store retains DPAPI and performs one
 atomic file replacement. Partially loaded profiles cannot replace the original
 metadata. Exit-time persistence errors do not skip stopping account runtimes.
+
+## Local performance and ownership
+
+Direct discovery passes parsed task groups from the HTTP fetcher to the scheduler.
+The HTML-returning fetch API still serves callers that need the original page.
+Each HTTP response has a 16 MiB decoded-body budget. Embedded activity assignments
+use the standard JSON decoder for strict JSON and PyJSON5 for the supported
+literal syntax. A browser handles pages whose task data requires rendering.
+The native decoder and the Shanghai time zone must be present in Windows packages.
+
+The discovery service retains at most 128 rooms. A cache hit requires the same
+login fingerprint, and schedule selection runs against the current time even
+on a hit. Invalidation and newer completed requests take precedence over a late
+cache write. A synchronous WebDriver startup or shutdown can still delay the
+calling worker after its discovery budget expires.
+
+The account workspace owns its current health, task snapshot and pending text.
+Workers publish a copy of mutable progress records before crossing into Qt.
+The selected workspace projects its snapshot into the reward table. A health
+update within the same application state only changes the relevant status text.
+Account switches, state transitions and changed reward rows still update the
+corresponding controls. Log producers append to a bounded buffer which the UI
+drains under the handler lock.
+
+The runtime, manual refresh and background monitoring share reward-node identity.
+They associate replies with requested IDs, and a duplicate ID cannot authorize
+a local claim confirmation. The account request coordinator wakes waiting
+operations when a permit is released or its cooldown elapses.
+
+The profile loader reads metadata and encrypted entries from one file snapshot.
+Saving or removing a profile commits metadata and credential changes in one file
+replacement. The single-instance guard serializes GUI startup. Independent
+external writers to the same credential file still require coordination.
+
+Run `python benchmarks/local_workflows.py` for offline discovery and Qt callback
+timings. Pass `--source <checkout>` to apply the same fixtures to another tree.
+The benchmark verifies ordered task IDs and the final displayed concurrency.

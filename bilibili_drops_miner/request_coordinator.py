@@ -19,7 +19,7 @@ class AccountRequestCoordinator:
     """Coordinate account-owned requests across GUI and runtime threads."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._condition = threading.Condition(threading.Lock())
         self._active_groups: dict[str, RequestPermit] = {}
         self._cooldown_until: dict[str, float] = {}
         self._sequence = 0
@@ -31,21 +31,18 @@ class AccountRequestCoordinator:
         group: str | None = None,
         now: float | None = None,
     ) -> RequestPermit | None:
-        normalized_group = group or operation
-        current = time.monotonic() if now is None else now
-        with self._lock:
-            if current < self._cooldown_until.get(normalized_group, 0.0):
-                return None
-            if normalized_group in self._active_groups:
-                return None
-            self._sequence += 1
-            permit = RequestPermit(
-                operation=operation,
-                group=normalized_group,
-                sequence=self._sequence,
-            )
-            self._active_groups[normalized_group] = permit
-            return permit
+        with self._condition:
+            current = time.monotonic() if now is None else now
+            return self._try_begin_locked(operation, group or operation, current)
+
+    def _try_begin_locked(self, operation: str, group: str, now: float) -> RequestPermit | None:
+        if group in self._active_groups or now < self._cooldown_until.get(group, 0.0):
+            return None
+        self._sequence += 1
+        permit = RequestPermit(operation, group, self._sequence)
+        self._active_groups[group] = permit
+        self._cooldown_until.pop(group, None)
+        return permit
 
     def finish(
         self,
@@ -55,9 +52,8 @@ class AccountRequestCoordinator:
         now: float | None = None,
     ) -> None:
         current = time.monotonic() if now is None else now
-        with self._lock:
-            active = self._active_groups.get(permit.group)
-            if active != permit:
+        with self._condition:
+            if self._active_groups.get(permit.group) is not permit:
                 return
             self._active_groups.pop(permit.group, None)
             if cooldown_seconds > 0:
@@ -65,6 +61,7 @@ class AccountRequestCoordinator:
                     self._cooldown_until.get(permit.group, 0.0),
                     current + cooldown_seconds,
                 )
+            self._condition.notify_all()
 
     def cooldown_remaining(
         self,
@@ -73,7 +70,7 @@ class AccountRequestCoordinator:
         now: float | None = None,
     ) -> float:
         current = time.monotonic() if now is None else now
-        with self._lock:
+        with self._condition:
             return max(0.0, self._cooldown_until.get(group, 0.0) - current)
 
     def acquire(
@@ -83,18 +80,24 @@ class AccountRequestCoordinator:
         group: str | None = None,
         timeout_seconds: float = 10.0,
     ) -> RequestPermit | None:
+        group = group or operation
         deadline = time.monotonic() + max(0.0, timeout_seconds)
-        while True:
-            permit = self.try_begin(operation, group=group)
-            if permit is not None:
-                return permit
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            time.sleep(min(0.25, remaining))
+        with self._condition:
+            while True:
+                now = time.monotonic()
+                permit = self._try_begin_locked(operation, group, now)
+                if permit is not None:
+                    return permit
+                remaining = deadline - now
+                if remaining <= 0:
+                    return None
+                cooldown = self._cooldown_until.get(group, 0.0) - now
+                self._condition.wait(min(remaining, cooldown) if cooldown > 0 else remaining)
+                if time.monotonic() >= deadline:
+                    return None
 
     def is_active(self, group: str) -> bool:
-        with self._lock:
+        with self._condition:
             return group in self._active_groups
 
 

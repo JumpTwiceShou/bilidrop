@@ -1,3 +1,4 @@
+import gzip
 import json
 import time
 
@@ -52,6 +53,37 @@ def discover_without_browser(cookie=""):
         room_status_fetcher=lambda *_args: 1,
     )
     return service.discover(23612045, cookie=cookie, force_refresh=True)
+
+
+def test_direct_discovery_decodes_the_matching_page_once(serve_pages, monkeypatch):
+    from bilibili_drops_miner import task_discovery, task_page_fetcher
+
+    seen = []
+    extract = task_page_fetcher.extract_bili_live_task_groups
+
+    def record(page):
+        seen.append(page)
+        return extract(page)
+
+    monkeypatch.setattr(task_page_fetcher, "extract_bili_live_task_groups", record)
+    monkeypatch.setattr(task_discovery, "extract_bili_live_task_groups", record)
+    serve_pages(lambda _: httpx.Response(200, text=TASK_HTML))
+    assert discover_without_browser().selected_group.task_ids == ("fixture-current-task",)
+    assert seen == [TASK_HTML]
+    assert task_page_fetcher.fetch_task_page(23612045, "", 3) == TASK_HTML
+
+
+def test_decoded_page_budget_applies_to_compressed_responses(serve_pages, monkeypatch):
+    from bilibili_drops_miner import task_page_fetcher
+
+    content = (TASK_HTML + " " * 3000).encode()
+    serve_pages(lambda _: httpx.Response(
+        200, headers={"Content-Encoding": "gzip"}, stream=httpx.ByteStream(gzip.compress(content))
+    ))
+    monkeypatch.setattr(task_page_fetcher, "MAX_PAGE_BYTES", len(content))
+    assert discover_without_browser().succeeded
+    monkeypatch.setattr(task_page_fetcher, "MAX_PAGE_BYTES", len(content) - 1)
+    assert not discover_without_browser().succeeded
 
 
 @pytest.mark.parametrize("failure", ["unavailable", "read-timeout"])

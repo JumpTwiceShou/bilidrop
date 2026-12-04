@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from bilibili_drops_miner.client_parts.task_parsing import coerce_task_number
+
 
 @dataclass(slots=True)
 class DanmuServerConf:
@@ -41,15 +43,11 @@ class LiveTraceSession:
     secret_rule: list[int]
 
 
-@dataclass(slots=True)
-class TaskCheckpointProgress:
-    sid: str
-    alias: str
+class _TaskStatus:
+    __slots__ = ()
     status: int
     cur_value: int | float
     limit_value: int | float
-    award_name: str = ""
-    award_count: int | float = 0
 
     @property
     def is_claimable(self) -> bool:
@@ -63,18 +61,25 @@ class TaskCheckpointProgress:
 
     @property
     def is_completed(self) -> bool:
-        try:
-            limit = float(self.limit_value)
-            cur = float(self.cur_value)
-            if limit > 0:
-                return cur >= limit
-        except (TypeError, ValueError):
-            pass
+        limit = coerce_task_number(self.limit_value)
+        if limit > 0:
+            return coerce_task_number(self.cur_value) >= limit
         return self.is_claimable or self.is_claimed
 
 
 @dataclass(slots=True)
-class TaskProgress:
+class TaskCheckpointProgress(_TaskStatus):
+    sid: str
+    alias: str
+    status: int
+    cur_value: int | float
+    limit_value: int | float
+    award_name: str = ""
+    award_count: int | float = 0
+
+
+@dataclass(slots=True)
+class TaskProgress(_TaskStatus):
     task_id: str
     task_name: str
     status: int
@@ -87,26 +92,6 @@ class TaskProgress:
     award_type: int = 0
     can_edit: int = 0
     is_need_polling: int = 0
-
-    @property
-    def is_claimable(self) -> bool:
-        return self.status == 2
-
-    @property
-    def is_claimed(self) -> bool:
-        return self.status in (3, 6)
-
-    @property
-    def is_completed(self) -> bool:
-        try:
-            limit = float(self.limit_value)
-            cur = float(self.cur_value)
-            if limit > 0:
-                return cur >= limit
-        except (TypeError, ValueError):
-            pass
-        # 无可用进度指标时，仅信任明确的终态（已领取等）。
-        return self.is_claimable or self.is_claimed
 
 
 @dataclass(slots=True)

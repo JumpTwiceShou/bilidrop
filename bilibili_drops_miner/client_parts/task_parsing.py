@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any
 
 
@@ -14,28 +15,24 @@ def first_present_value(mapping: dict[str, Any], keys: tuple[str, ...]) -> Any:
 
 
 def coerce_task_number(value: Any) -> int | float:
-    if value is None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(number):
         return 0
     if isinstance(value, (int, float)):
         return value
-    text = str(value).strip()
-    if not text:
-        return 0
-    try:
-        number = float(text)
-    except ValueError:
-        return 0
-    if number.is_integer():
-        return int(number)
-    return number
+    if isinstance(value, str) and abs(number) >= 2**53:
+        try:
+            return int(value)
+        except ValueError:
+            pass
+    return int(number) if number.is_integer() else number
 
 
 def coerce_task_int(value: Any) -> int:
-    number = coerce_task_number(value)
-    try:
-        return int(float(number))
-    except (TypeError, ValueError):
-        return 0
+    return int(coerce_task_number(value))
 
 
 def normalize_progress_candidates(values: Any) -> list[dict[str, Any]]:
@@ -62,47 +59,23 @@ def normalize_checkpoint_candidates(values: Any) -> list[dict[str, Any]]:
 def extract_task_indicator_values(
     indicators: Any,
 ) -> tuple[int | float, int | float]:
-    candidates = normalize_progress_candidates(indicators)
-    if not candidates:
-        return 0, 0
+    best = (0, 0)
+    watch = (0, 0)
+    for item in normalize_progress_candidates(indicators):
+        kind = str(first_present_value(item, ("type", "indicator_type", "indicator_id")) or "").lower()
+        current, limit = _progress_values(item)
+        if kind in {"watch_time", "watch", "live_watch", "duration", "live_time"}:
+            if limit >= watch[1]:
+                watch = (current, limit)
+        elif limit >= best[1]:
+            best = (current, limit)
+    return watch if watch[1] > 0 else best
 
-    watch_types = {"watch_time", "watch", "live_watch", "duration", "live_time"}
-    best_cur: int | float = 0
-    best_limit: int | float = 0
-    watch_cur: int | float = 0
-    watch_limit: int | float = 0
 
-    for indicator in candidates:
-        indicator_type = str(
-            first_present_value(
-                indicator,
-                ("type", "indicator_type", "indicator_id"),
-            )
-            or ""
-        ).lower()
-        cur_value = coerce_task_number(
-            first_present_value(
-                indicator,
-                ("cur_value", "cur", "current", "progress"),
-            )
-        )
-        limit_value = coerce_task_number(
-            first_present_value(
-                indicator,
-                ("limit", "target", "total", "max", "max_value"),
-            )
-        )
-        if indicator_type in watch_types:
-            if limit_value >= watch_limit:
-                watch_cur = cur_value
-                watch_limit = limit_value
-        elif limit_value >= best_limit:
-            best_cur = cur_value
-            best_limit = limit_value
-
-    if watch_limit > 0:
-        return watch_cur, watch_limit
-    return best_cur, best_limit
+def _progress_values(item: dict) -> tuple[int | float, int | float]:
+    current = first_present_value(item, ("cur_value", "cur", "current", "progress"))
+    limit = first_present_value(item, ("limit", "target", "total", "max", "max_value"))
+    return coerce_task_number(current), coerce_task_number(limit)
 
 
 def extract_checkpoint_progress_values(
@@ -113,16 +86,4 @@ def extract_checkpoint_progress_values(
         if limit_value > 0:
             return cur_value, limit_value
 
-    cur_value = coerce_task_number(
-        first_present_value(
-            checkpoint,
-            ("cur_value", "cur", "current", "progress"),
-        )
-    )
-    limit_value = coerce_task_number(
-        first_present_value(
-            checkpoint,
-            ("limit", "target", "total", "max", "max_value"),
-        )
-    )
-    return cur_value, limit_value
+    return _progress_values(checkpoint)

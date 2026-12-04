@@ -26,6 +26,7 @@ LOGGER = logging.getLogger(__name__)
 HealthCallback = Callable[[RuntimeHealth], None]
 TaskSnapshotCallback = Callable[[TaskSnapshot], None]
 RewardsSettledCallback = Callable[[tuple[str, ...]], None]
+WatchCompletedCallback = Callable[[tuple[str, ...], bool], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,12 +45,14 @@ class BilibiliWatchTimeMiner:
         on_health: HealthCallback | None = None,
         on_task_snapshot: TaskSnapshotCallback | None = None,
         on_rewards_settled: RewardsSettledCallback | None = None,
+        on_watch_completed: WatchCompletedCallback | None = None,
         request_coordinator: AccountRequestCoordinator | None = None,
     ) -> None:
         self.config = config
         self._on_health = on_health
         self._on_task_snapshot = on_task_snapshot
         self._on_rewards_settled = on_rewards_settled
+        self._on_watch_completed = on_watch_completed
         self._thread_stop_event = threading.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._async_stop_event: asyncio.Event | None = None
@@ -158,6 +161,7 @@ class BilibiliWatchTimeMiner:
             account_label=account_label,
             on_snapshot=self._handle_task_snapshot,
             on_rewards_settled=self._on_rewards_settled,
+            on_watch_completed=self._on_watch_completed,
             request_coordinator=self._request_coordinator,
         )
         monitor_task = asyncio.create_task(
@@ -261,6 +265,28 @@ class BilibiliWatchTimeMiner:
             return False
         bounded = max(1, min(128, int(target)))
         loop.call_soon_threadsafe(self._resize_session_tasks, bounded)
+        return True
+
+    def boost_automatic_concurrency(self, reason: str = "") -> bool:
+        """Wake an automatic runtime without changing fixed-user settings."""
+        loop = self._loop
+        controller = self._adaptive_controller
+        if loop is None or controller is None or not loop.is_running():
+            return False
+
+        def apply() -> None:
+            current = self._adaptive_controller
+            if current is None:
+                return
+            target = current.signal_activity(reason)
+            self._resize_session_tasks(target)
+            self._set_health(
+                concurrency_mode="automatic",
+                concurrency_phase=current.phase,
+                concurrency_detail=current.status_detail,
+            )
+
+        loop.call_soon_threadsafe(apply)
         return True
 
     def force_fixed_sessions_per_room(self, target: int) -> bool:

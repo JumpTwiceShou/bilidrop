@@ -13,19 +13,12 @@ from bilibili_drops_miner.client_parts.task_parsing import (
     extract_task_indicator_values,
     first_present_value,
     normalize_checkpoint_candidates,
+    normalize_progress_candidates,
 )
 
 
 def normalize_task_ids(task_ids: list[str]) -> list[str]:
-    normalized: list[str] = []
-    seen: set[str] = set()
-    for task_id in task_ids:
-        value = task_id.strip()
-        if not value or value in seen:
-            continue
-        seen.add(value)
-        normalized.append(value)
-    return normalized
+    return list(dict.fromkeys(value for task_id in task_ids if (value := task_id.strip())))
 
 
 def parse_task_checkpoints(check_points: Any) -> list[TaskCheckpointProgress]:
@@ -55,10 +48,9 @@ def parse_task_checkpoints(check_points: Any) -> list[TaskCheckpointProgress]:
             or first_present_value(award, ("award_name", "reward_name", "name", "title"))
             or ""
         )
-        award_count = coerce_task_number(
-            first_present_value(item, ("count", "award_count", "num"))
-            or first_present_value(award, ("count", "award_count", "num"))
-        )
+        count_keys = ("count", "award_count", "num")
+        count = first_present_value(item, count_keys)
+        award_count = coerce_task_number(count if count is not None else first_present_value(award, count_keys))
         checkpoints.append(
             TaskCheckpointProgress(
                 sid=sid,
@@ -74,6 +66,8 @@ def parse_task_checkpoints(check_points: Any) -> list[TaskCheckpointProgress]:
 
 
 def parse_task_progress_payload(payload: dict[str, Any]) -> list[TaskProgress]:
+    if not isinstance(payload, dict):
+        raise ValueError("查询任务进度失败: 响应格式错误")
     if payload.get("code") != 0:
         raise ValueError(f"查询任务进度失败: {payload.get('message')}")
 
@@ -85,9 +79,7 @@ def parse_task_progress_payload(payload: dict[str, Any]) -> list[TaskProgress]:
     else:
         task_list = []
     progresses: list[TaskProgress] = []
-    for item in task_list:
-        if not isinstance(item, dict):
-            continue
+    for item in normalize_progress_candidates(task_list):
         task_id = str(first_present_value(item, ("task_id", "sid", "id")) or "")
         task_name = str(
             first_present_value(item, ("task_name", "name", "title", "alias"))
@@ -104,10 +96,10 @@ def parse_task_progress_payload(payload: dict[str, Any]) -> list[TaskProgress]:
             limit_value = coerce_task_number(
                 first_present_value(item, ("limit", "target", "total"))
             )
-        if cur_value <= 0:
-            cur_value = coerce_task_number(
-                first_present_value(item, ("cur_value", "cur", "progress"))
-            )
+            if cur_value <= 0:
+                cur_value = coerce_task_number(
+                    first_present_value(item, ("cur_value", "cur", "progress"))
+                )
         if limit_value <= 0 and check_points:
             best_checkpoint = max(check_points, key=lambda point: point.limit_value)
             cur_value = best_checkpoint.cur_value

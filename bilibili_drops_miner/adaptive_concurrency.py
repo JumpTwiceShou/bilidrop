@@ -12,14 +12,14 @@ class ProgressSample:
 
 
 class AdaptiveConcurrencyController:
-    """Use 16 sessions while catching up, then lock the task to 2."""
+    """Use catch-up sessions while active, then keep one low-rate heartbeat."""
 
     def __init__(
         self,
         *,
         start_in_steady_mode: bool = False,
         catchup_sessions: int = 16,
-        steady_sessions: int = 2,
+        steady_sessions: int = 1,
         sample_window_seconds: float = 180.0,
         minimum_progress_delta: float = 16.0,
     ) -> None:
@@ -37,6 +37,7 @@ class AdaptiveConcurrencyController:
         )
         self._evaluation_anchor: ProgressSample | None = None
         self._missing_progress_since: float | None = None
+        self._claimable_signature: frozenset[str] = frozenset()
         self._status_detail = (
             "后台检测到任务刚开始，等待首个进度；"
             f"初始为 0 时保持每房间 {self.steady_sessions} 个会话"
@@ -63,12 +64,41 @@ class AdaptiveConcurrencyController:
     def status_detail(self) -> str:
         return self._status_detail
 
+    def signal_activity(self, reason: str = "") -> int:
+        """Return to catch-up after timer or reward activity."""
+        self._settled = False
+        self._target = self.catchup_sessions
+        self._evaluation_anchor = None
+        self._missing_progress_since = None
+        self._auto_new_task_candidate = False
+        detail = reason.strip() or "检测到计时或奖励变化"
+        self._status_detail = (
+            f"{detail}；恢复每房间 {self.catchup_sessions} 个会话，"
+            f"{int(self.sample_window_seconds // 60)} 分钟后按进度决定是否降低"
+        )
+        return self._target
+
     def observe(
         self,
         snapshot: TaskSnapshot,
         *,
         observed_at: float,
     ) -> int:
+        woke_for_claimable = False
+        claimable_signature = frozenset(
+            str(getattr(node, "sid", "") or task.task_id).strip()
+            for task in snapshot.progresses
+            for node in task.check_points or (task,)
+            if node.is_claimable
+            and str(getattr(node, "sid", "") or task.task_id).strip()
+        )
+        if claimable_signature.difference(self._claimable_signature):
+            self._claimable_signature = claimable_signature
+            self.signal_activity("检测到新的可领取奖励")
+            woke_for_claimable = True
+        else:
+            self._claimable_signature = claimable_signature
+
         signature = tuple(
             sorted(
                 str(task.task_id)
@@ -127,7 +157,12 @@ class AdaptiveConcurrencyController:
                 return self._target
             self._auto_new_task_candidate = False
             self._target = self.catchup_sessions
-            self._status_detail = (
+            prefix = (
+                "检测到新的可领取奖励；"
+                if woke_for_claimable
+                else ""
+            )
+            self._status_detail = prefix + (
                 f"首轮基准 {value:g}；使用每房间 {self.catchup_sessions} 个会话，"
                 f"{int(self.sample_window_seconds // 60)} 分钟后检查是否增加 "
                 f"{self.minimum_progress_delta:g}"

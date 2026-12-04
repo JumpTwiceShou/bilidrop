@@ -96,6 +96,14 @@ def test_qr_pixmap_is_rendered_without_pillow(app) -> None:
     assert pixmap.width() == pixmap.height()
 
 
+@pytest.mark.parametrize("data", [{}, {"code": None}, {"code": False}, {"code": "unknown"}, {"code": 0}])
+def test_qr_poll_requires_explicit_success_and_a_session_cookie(data):
+    response = httpx.Response(200, headers={"Set-Cookie": "buvid3=fixture; Path=/"},
+                              json={"code": 0, "data": data})
+    service = BilibiliQrLoginService(transport=httpx.MockTransport(lambda _: response))
+    assert service.poll(QrLoginSession("", "fixture")).state is QrLoginState.ERROR
+
+
 def test_cancelled_qr_dialog_discards_queued_results(app, monkeypatch):
     monkeypatch.setattr(QrLoginDialog, "_create_session", lambda self: None)
     success = []

@@ -148,7 +148,7 @@ def test_automatic_runtime_uses_configured_32_session_catchup(
     assert not thread.is_alive()
 
 
-def test_guarded_automatic_runtime_still_starts_with_two_sessions(
+def test_guarded_automatic_runtime_keeps_one_heartbeat_session(
     monkeypatch,
 ) -> None:
     FakeWorker.loop_ids.clear()
@@ -172,11 +172,52 @@ def test_guarded_automatic_runtime_still_starts_with_two_sessions(
     thread = threading.Thread(target=miner.run)
     thread.start()
     deadline = time.monotonic() + 3
-    while miner.health.target_sessions != 2 and time.monotonic() < deadline:
+    while miner.health.target_sessions != 1 and time.monotonic() < deadline:
         time.sleep(0.01)
 
-    assert miner.health.target_sessions == 2
-    assert "2" in miner.health.concurrency_detail
+    assert miner.health.target_sessions == 1
+    assert "1" in miner.health.concurrency_detail
+
+    miner.stop()
+    thread.join(timeout=3)
+    assert not thread.is_alive()
+
+
+def test_timer_activity_raises_a_one_session_runtime_to_catchup(
+    monkeypatch,
+) -> None:
+    FakeWorker.loop_ids.clear()
+    FakeWorker.started = 0
+    monkeypatch.setattr(
+        miner_module,
+        "BilibiliClient",
+        lambda _cookie: FakeClient(),
+    )
+    monkeypatch.setattr(miner_module, "AccountTaskMonitor", FakeMonitor)
+    monkeypatch.setattr(miner_module, "X25KnWorker", FakeWorker)
+    miner = miner_module.BilibiliWatchTimeMiner(
+        MinerConfig(
+            "cookie",
+            [1],
+            thread_count=32,
+            concurrency_mode="automatic",
+            automatic_start_in_steady_mode=True,
+        )
+    )
+    thread = threading.Thread(target=miner.run)
+    thread.start()
+    deadline = time.monotonic() + 3
+    while miner.health.target_sessions != 1 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert miner.health.target_sessions == 1
+
+    assert miner.boost_automatic_concurrency("观赛计时增加")
+    deadline = time.monotonic() + 3
+    while miner.health.target_sessions != 32 and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    assert miner.health.target_sessions == 32
+    assert "观赛计时增加" in miner.health.concurrency_detail
 
     miner.stop()
     thread.join(timeout=3)

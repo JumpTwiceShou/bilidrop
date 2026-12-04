@@ -42,6 +42,17 @@ def _monitor(client, on_snapshot=None):
     )
 
 
+def test_published_snapshot_does_not_change_after_local_claim():
+    snapshots = []
+    monitor = _monitor(object(), on_snapshot=snapshots.append)
+    node = TaskCheckpointProgress("node", "first", 2, 1, 1)
+    task = TaskProgress("day", "Day", 2, 1, 1, [node])
+    monitor._emit(TaskSnapshot(progresses=(task,)))
+    node.status = 3
+    task.check_points.clear()
+    assert snapshots[0].progresses[0].check_points[0].status == 2
+
+
 @pytest.mark.parametrize("returned_ids", [["a"], ["a", "foreign"], ["a", "a", "b"], []])
 def test_client_rejects_progress_without_exact_requested_coverage(
     monkeypatch, returned_ids

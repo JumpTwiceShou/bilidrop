@@ -21,6 +21,61 @@ from bilibili_drops_miner.gui_parts.cookie_profiles import (
 from bilibili_drops_miner.gui_parts.config_io import save_stored_config_data
 
 
+def test_profile_load_and_save_verify_one_file_snapshot_each(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    store = JsonCredentialStore(tmp_path / "store.json")
+    reads = []
+    read = store._read
+
+    def counted():
+        reads.append(1)
+        return read()
+
+    monkeypatch.setattr(store, "_read", counted)
+    profiles = [CookieProfile(str(i), f"fixture-{i}", credential_id=str(i)) for i in range(12)]
+    save_cookie_profiles(profiles, credential_store=store)
+    assert len(reads) == 2  # read for update, then verify the replacement
+    reads.clear()
+    assert load_cookie_profile_state(credential_store=store).profiles == profiles
+    assert len(reads) == 1
+
+
+def test_duplicate_credential_ids_fail_before_replacing_the_file(tmp_path):
+    store = JsonCredentialStore(tmp_path / "store.json")
+    first = CookieProfile("first", "fixture1", credential_id="same")
+    save_cookie_profiles([first], credential_store=store)
+    original = store.path.read_bytes()
+    with pytest.raises(ValueError, match="冲突"):
+        save_cookie_profiles([first, CookieProfile("second", "fixture2", credential_id="same")],
+                             credential_store=store)
+    assert store.path.read_bytes() == original
+
+
+def test_removing_an_account_is_one_replacement_and_can_fail_atomically(tmp_path, monkeypatch):
+    store = JsonCredentialStore(tmp_path / "store.json")
+    keep, remove = [CookieProfile(k, "fixture-" + k, credential_id=k) for k in ("keep", "remove")]
+    save_cookie_profiles([keep, remove], credential_store=store)
+    original = store.path.read_bytes()
+    replace = credential_store_module.os.replace
+    writes = []
+
+    def intercept(source, target):
+        data = json.loads(Path(source).read_text(encoding="utf-8"))
+        assert set(data["credentials"]) == {"keep"}
+        assert [p["credential_id"] for p in data["metadata"]["cookie_profiles"]["accounts"]] == ["keep"]
+        writes.append(target)
+        if len(writes) == 1:
+            raise OSError("disk busy")
+        replace(source, target)
+
+    monkeypatch.setattr(credential_store_module.os, "replace", intercept)
+    with pytest.raises(OSError, match="disk busy"):
+        save_cookie_profiles([keep], credential_store=store, removed_credential_id="remove")
+    assert store.path.read_bytes() == original
+    save_cookie_profiles([keep], credential_store=store, removed_credential_id="remove")
+    assert len(writes) == 2 and store.get("remove") == ""
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="DPAPI is Windows-specific")
 def test_windows_combined_store_keeps_metadata_but_not_plaintext_cookie(
     tmp_path,

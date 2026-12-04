@@ -7,6 +7,8 @@ from typing import Any
 
 from PySide6.QtWidgets import QInputDialog, QMessageBox, QWidget
 
+from bilibili_drops_miner.automatic_mining import event_reward_groups
+
 from bilibili_drops_miner.gui_parts.browser_sniffer import start_browser_sniff
 from bilibili_drops_miner.gui_parts.browser_utils import (
     available_browsers,
@@ -17,7 +19,7 @@ from bilibili_drops_miner.gui_parts.browser_utils import (
     find_browser,
 )
 from bilibili_drops_miner.utils import extract_bili_live_task_groups
-from bilibili_drops_miner.domain import DiscoveryStatus, TaskDiscoveryResult
+from bilibili_drops_miner.domain import DiscoveredTaskGroup, DiscoveryStatus, TaskDiscoveryResult
 from bilibili_drops_miner.task_discovery import TaskDiscoveryService
 from bilibili_drops_miner.task_page_fetcher import extract_room_aliases
 
@@ -36,6 +38,7 @@ class BrowserActions:
         get_room_ids: Callable[[], list[int]] | None = None,
         get_cookie: Callable[[], str] | None = None,
         set_discovery_status: Callable[[str, bool], None] | None = None,
+        show_event_groups: Callable[[int, tuple[DiscoveredTaskGroup, ...]], None] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._parent = parent
@@ -45,6 +48,7 @@ class BrowserActions:
         self._set_room_id = set_room_id
         self._set_cookie = set_cookie
         self._set_task_ids = set_task_ids
+        self._show_event_groups = show_event_groups
         self._get_room_ids = get_room_ids or (lambda: [])
         self._get_cookie = get_cookie or (lambda: "")
         self._set_discovery_status = set_discovery_status or (
@@ -145,6 +149,10 @@ class BrowserActions:
         result = TaskDiscoveryService._result_from_groups(
             room_id or 0, TaskDiscoveryService.groups_from_data(task_groups)
         )
+        day_groups = event_reward_groups(result.groups)
+        if day_groups and self._show_event_groups is not None and room_id:
+            self._show_event_groups(room_id, day_groups)
+            return
         if result.status == DiscoveryStatus.NO_TASKS:
             self._set_task_ids("")
             self._set_discovery_status(result.message, False)
@@ -342,6 +350,8 @@ class BrowserActions:
                     "label": group.label,
                     "task_ids": list(group.task_ids),
                     "active": group.active,
+                    "calendar_only": group.calendar_only,
+                    "daily_timer_id": group.daily_timer_id,
                     "start_at": (
                         group.start_at.isoformat()
                         if group.start_at is not None

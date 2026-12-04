@@ -5,9 +5,12 @@ import logging
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
+from bilibili_drops_miner.automatic_mining import claimable_reward_task_ids, read_event_rewards, unique_claim_results
 from bilibili_drops_miner.client import BilibiliClient, LiveWatchTime
-from bilibili_drops_miner.domain import TaskSnapshot
+from bilibili_drops_miner.domain import DiscoveredTaskGroup, TaskSnapshot, completed_units, reward_nodes
 from bilibili_drops_miner.gui_parts.task_presenter import (
     format_live_watch_time_progress,
     format_reward_claim_results,
@@ -36,10 +39,16 @@ class TaskController:
         request_runtime_refresh: Callable[[], bool] | None = None,
         claim_runtime_rewards: Callable[[], Future | None] | None = None,
         request_coordinator: AccountRequestCoordinator | None = None,
+        get_generation: Callable[[], int] | None = None,
+        get_event_groups: Callable[[], tuple[DiscoveredTaskGroup, ...]] | None = None,
+        confirmed_event_rewards: Callable[[tuple[DiscoveredTaskGroup, ...], date], frozenset[str]] | None = None,
     ) -> None:
         self._get_cookie = get_cookie
         self._get_room_ids = get_room_ids
         self._get_task_ids = get_task_ids
+        self._get_event_groups = get_event_groups or (lambda: ())
+        self._confirmed_event_rewards = confirmed_event_rewards or (lambda _groups, _day: frozenset())
+        self._get_generation = get_generation or (lambda: 0)
         self._show_warning = show_warning
         self._set_task_progress_text = set_task_progress_text
         self._set_task_snapshot = set_task_snapshot or (lambda _snapshot: None)
@@ -64,6 +73,7 @@ class TaskController:
         self._watch_time_ruids: dict[int, int] = {}
         self._latest_task_progresses = []
         self._claimed_completion_ids: set[str] = set()
+        self._progress_signature = None
 
     def reset_live_watch_time(self) -> None:
         with self._watch_time_lock:
@@ -164,6 +174,7 @@ class TaskController:
                 self._show_warning("提示", "请先填写 Cookie")
             return
         task_ids = self._get_task_ids()
+        event_groups = self._get_event_groups()
         if not task_ids:
             self._set_task_progress_text("无任务数据（未填写任务 ID）")
             return
@@ -172,6 +183,7 @@ class TaskController:
             logging.getLogger(__name__).info("已请求后台立即刷新任务进度")
             return
 
+        signature = self._selection_signature(cookie, task_ids)
         with self._task_refresh_lock:
             if self._task_refresh_inflight:
                 self._task_refresh_queued = True
@@ -195,20 +207,17 @@ class TaskController:
                 async def _query():
                     client = BilibiliClient(cookie)
                     try:
+                        if event_groups:
+                            progresses, _ = await read_event_rewards(
+                                client, event_groups, confirmed_ids=self._confirmed_event_rewards(event_groups, signature[-1]),
+                            )
+                            return progresses
                         return await client.get_task_progress(task_ids)
                     finally:
                         await client.close()
 
-                async def _query_with_timeout():
-                    return await asyncio.wait_for(_query(), timeout=45)
-
-                progresses = asyncio.run(_query_with_timeout())
-                self._post_ui_task(
-                    self._publish_progress,
-                    cookie,
-                    task_ids,
-                    progresses,
-                )
+                progresses = asyncio.run(asyncio.wait_for(_query(), timeout=45))
+                self._post_ui_task(self._publish_progress, signature, progresses)
             except Exception as exc:
                 logging.getLogger(__name__).warning("刷新任务失败: %s", exc)
                 result_text = f"刷新任务失败: {exc}"
@@ -226,7 +235,7 @@ class TaskController:
                         self._task_refresh_queued = False
 
                 def complete() -> None:
-                    current = self._selection_matches(cookie, task_ids)
+                    current = self._selection_matches(signature)
                     self._complete_task_refresh(result_text if current else "", rerun)
 
                 self._post_ui_task(complete)
@@ -239,10 +248,12 @@ class TaskController:
             self._show_warning("提示", "请先填写 Cookie")
             return
         task_ids = self._get_task_ids()
+        event_groups = self._get_event_groups()
         if not task_ids:
             self._show_warning("提示", "请先填写或自动获取任务 ID")
             return
 
+        signature = self._selection_signature(cookie, task_ids)
         with self._reward_claim_lock:
             if self._reward_claim_inflight:
                 logging.getLogger(__name__).info("已有领奖任务进行中，请稍候")
@@ -277,33 +288,41 @@ class TaskController:
                 async def _claim():
                     client = BilibiliClient(cookie)
                     try:
-                        progresses = await client.get_task_progress(task_ids)
-                        if not self._selection_matches(cookie, task_ids):
-                            return [], []
-                        claim_ids = [
-                            claim_task_id
-                            for _marker_id, claim_task_id, progress in (
-                                self._completed_progress_units(progresses)
+                        if event_groups:
+                            progresses, _ = await read_event_rewards(
+                                client, event_groups, confirmed_ids=self._confirmed_event_rewards(event_groups, signature[-1]),
                             )
-                            if claim_task_id
-                            and bool(getattr(progress, "is_claimable", False))
-                        ]
+                        else:
+                            progresses = await client.get_task_progress(task_ids)
+                        if not self._selection_matches(signature):
+                            return [], []
+                        if event_groups:
+                            claim_ids = claimable_reward_task_ids(TaskSnapshot(progresses=tuple(progresses)))
+                        else:
+                            claim_ids = [unit.claim_task_id for unit in completed_units(progresses)
+                                         if unit.claim_task_id and unit.progress.is_claimable]
                         if not claim_ids:
                             return progresses, []
-                        results = await client.receive_all_mission_rewards(claim_ids)
+                        if event_groups:
+                            results = await client.receive_all_mission_rewards(
+                                claim_ids, can_claim=lambda: self._selection_matches(signature),
+                            )
+                        else:
+                            results = await client.receive_all_mission_rewards(claim_ids)
                         return progresses, results
                     finally:
                         await client.close()
 
                 progresses, results = asyncio.run(_claim())
-                if not self._selection_matches(cookie, task_ids):
+                if not self._selection_matches(signature):
                     return
 
                 def remember_claims() -> None:
-                    if self._selection_matches(cookie, task_ids):
-                        self._latest_task_progresses = list(progresses)
-                        self._apply_known_claimed_statuses(progresses)
+                    if self._selection_matches(signature):
+                        self._remember_progress(signature, progresses)
                         self._record_claim_results(results)
+                        if event_groups:
+                            self._set_task_snapshot(TaskSnapshot(progresses=tuple(progresses)))
 
                 self._post_ui_task(remember_claims)
                 result_text = format_reward_claim_results(results)
@@ -323,7 +342,7 @@ class TaskController:
                     logging.getLogger(__name__).info("领取奖励结果:\n%s", result_text)
 
                 def finish() -> None:
-                    if not self._selection_matches(cookie, task_ids):
+                    if not self._selection_matches(signature):
                         return
                     if refresh_after:
                         self.refresh(manual=False)
@@ -334,74 +353,35 @@ class TaskController:
 
         threading.Thread(target=_do, daemon=True, name="gui-reward-claim").start()
 
-    def _selection_matches(self, cookie: str, task_ids: list[str]) -> bool:
-        return cookie == self._get_cookie().strip() and set(task_ids) == set(
-            self._get_task_ids()
+    def _selection_signature(self, cookie, task_ids):
+        today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+        return cookie, frozenset(task_ids), self._get_generation(), today
+
+    def _selection_matches(self, signature) -> bool:
+        return signature == self._selection_signature(
+            self._get_cookie().strip(), self._get_task_ids()
         )
 
-    def _publish_progress(self, cookie, task_ids, progresses) -> None:
-        if not self._selection_matches(cookie, task_ids):
-            return
+    def _remember_progress(self, signature, progresses) -> None:
+        if signature != self._progress_signature:
+            self._claimed_completion_ids.clear()
+            self._progress_signature = signature
         self._latest_task_progresses = list(progresses)
-        self._apply_known_claimed_statuses(progresses)
-        self._set_task_snapshot(TaskSnapshot(progresses=tuple(progresses)))
+        for unit in reward_nodes(self._latest_task_progresses):
+            if unit.progress.is_claimed:
+                self._claimed_completion_ids.add(unit.marker_id)
+            if unit.marker_id in self._claimed_completion_ids:
+                unit.progress.status = 3
 
-    @staticmethod
-    def _completed_progress_units(progresses):
-        units = []
-        for task in progresses:
-            checkpoints = list(getattr(task, "check_points", []) or [])
-            if checkpoints:
-                for index, point in enumerate(checkpoints, start=1):
-                    if not point.is_completed:
-                        continue
-                    point_id = str(getattr(point, "sid", "") or index).strip()
-                    units.append(
-                        (
-                            f"{task.task_id}:checkpoint:{point_id}",
-                            str(
-                                getattr(point, "sid", "")
-                                or (task.task_id if len(checkpoints) == 1 else "")
-                            ).strip(),
-                            point,
-                        )
-                    )
-                continue
-            if task.is_completed:
-                units.append((f"{task.task_id}:task", task.task_id, task))
-        return units
-
-    def _apply_known_claimed_statuses(self, progresses) -> None:
-        for marker_id, _task_id, progress in self._completed_progress_units(progresses):
-            if bool(getattr(progress, "is_claimed", False)):
-                self._claimed_completion_ids.add(marker_id)
-            if marker_id in self._claimed_completion_ids:
-                progress.status = 3
+    def _publish_progress(self, signature, progresses) -> None:
+        if self._selection_matches(signature):
+            self._remember_progress(signature, progresses)
+            self._set_task_snapshot(TaskSnapshot(progresses=tuple(progresses)))
 
     def _record_claim_results(self, results) -> None:
-        units = self._completed_progress_units(self._latest_task_progresses)
-        for result in results:
-            if not bool(getattr(result, "success", False)):
-                continue
-            task_id = str(getattr(result, "task_id", "") or "").strip()
-            reward_name = str(getattr(result, "reward_name", "") or "").strip()
-            candidates = [
-                unit
-                for unit in units
-                if unit[1] == task_id
-                and not bool(getattr(unit[2], "is_claimed", False))
-            ]
-            if not candidates:
-                continue
-            matched = [
-                unit
-                for unit in candidates
-                if reward_name
-                and str(getattr(unit[2], "award_name", "") or "").strip() == reward_name
-            ]
-            identifiable = matched or candidates
-            if len(identifiable) != 1:
-                continue
-            selected = identifiable[0]
-            self._claimed_completion_ids.add(selected[0])
-            selected[2].status = 3
+        received = unique_claim_results(results)
+        for unit in reward_nodes(self._latest_task_progresses):
+            result = received.get(unit.claim_task_id)
+            if result is not None and result.success:
+                self._claimed_completion_ids.add(unit.marker_id)
+                unit.progress.status = 3

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import os
+from pathlib import Path
+from tempfile import gettempdir
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QLockFile, QObject, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 
@@ -25,19 +27,22 @@ class SingleInstanceGuard(QObject):
         self.server.newConnection.connect(self._accept_connections)
 
     def acquire(self, *, timeout_ms: int = 800) -> bool:
-        if self._notify_existing(timeout_ms=timeout_ms):
+        # Serialize probing and stale-socket cleanup across simultaneous launches.
+        key = hashlib.sha256(self.name.encode()).hexdigest()
+        lock = QLockFile(str(Path(gettempdir()) / f"bilidrop-{key}.lock"))
+        if not lock.tryLock(timeout_ms):
+            if not self._notify_existing(timeout_ms=timeout_ms):
+                raise OSError("无法取得程序启动锁或连接已运行的实例")
             return False
-
-        QLocalServer.removeServer(self.name)
-        if self.server.listen(self.name):
+        try:
+            if self._notify_existing(timeout_ms=timeout_ms):
+                return False
+            QLocalServer.removeServer(self.name)
+            if not self.server.listen(self.name):
+                raise OSError(f"无法创建本地实例服务：{self.server.errorString()}")
             return True
-
-        # A process may have won the startup race between the first connect and
-        # listen. Notify it instead of creating a second application instance.
-        if self._notify_existing(timeout_ms=timeout_ms):
-            return False
-        QLocalServer.removeServer(self.name)
-        return self.server.listen(self.name)
+        finally:
+            lock.unlock()
 
     def _notify_existing(self, *, timeout_ms: int) -> bool:
         socket = QLocalSocket()

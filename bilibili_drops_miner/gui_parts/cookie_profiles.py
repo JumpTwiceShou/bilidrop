@@ -7,6 +7,7 @@ import shutil
 import sys
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -75,7 +76,7 @@ def _legacy_credential_id(cookie: str) -> str:
 
 def _state_from_payload(
     payload: Any,
-    credential_store: CredentialStore,
+    get_credential: Callable[[str], str],
 ) -> CookieProfileState:
     raw_profiles: Any
     if isinstance(payload, dict):
@@ -93,18 +94,23 @@ def _state_from_payload(
         raise ValueError("Cookie 档案必须是列表或包含 accounts/cookies 列表的对象")
 
     profiles: list[CookieProfile] = []
+    seen_ids: set[str] = set()
     errors: list[str] = []
     for raw in raw_profiles:
         if not isinstance(raw, dict):
             errors.append("账号条目格式错误")
             continue
-        legacy_cookie = str(raw.get("cookie", "")).strip()
-        credential_id = str(raw.get("credential_id", "")).strip()
+        legacy_cookie = str(raw.get("cookie") or "").strip()
+        credential_id = str(raw.get("credential_id") or "").strip()
         if legacy_cookie and not credential_id:
             credential_id = _legacy_credential_id(legacy_cookie)
+        if credential_id in seen_ids:
+            errors.append("账号凭据 ID 重复")
+            continue
+        seen_ids.add(credential_id)
         try:
             cookie = legacy_cookie or (
-                credential_store.get(credential_id) if credential_id else ""
+                get_credential(credential_id) if credential_id else ""
             )
         except Exception as exc:
             errors.append(f"账号凭据读取失败（{type(exc).__name__}）")
@@ -138,10 +144,10 @@ def _state_from_payload(
 
 
 def _metadata_state(credential_store: CredentialStore) -> CookieProfileState:
-    payload = credential_store.get_metadata(COOKIE_PROFILE_METADATA_KEY)
+    payload, get_credential = credential_store.read_section(COOKIE_PROFILE_METADATA_KEY)
     if payload is None:
         return CookieProfileState([])
-    return _state_from_payload(payload, credential_store)
+    return _state_from_payload(payload, get_credential)
 
 
 def _read_legacy_state(
@@ -149,7 +155,7 @@ def _read_legacy_state(
     credential_store: CredentialStore,
 ) -> CookieProfileState:
     payload = json.loads(path.read_text(encoding="utf-8"))
-    return _state_from_payload(payload, credential_store)
+    return _state_from_payload(payload, credential_store.get)
 
 
 def _merge_states(
@@ -170,26 +176,6 @@ def _merge_states(
     if selected_id not in known_ids:
         selected_id = ""
     return CookieProfileState(profiles, selected_id)
-
-
-def _profile_signature(state: CookieProfileState) -> tuple:
-    return (
-        tuple(
-            (
-                profile.credential_id,
-                profile.remark,
-                profile.updated_at,
-                profile.cookie,
-                json.dumps(
-                    profile.settings,
-                    ensure_ascii=False,
-                    sort_keys=True,
-                ),
-            )
-            for profile in state.profiles
-        ),
-        state.last_selected_credential_id,
-    )
 
 
 def _legacy_archive_path(source: Path) -> Path:
@@ -255,7 +241,7 @@ def load_cookie_profile_state(
         last_selected_credential_id=merged.last_selected_credential_id,
     )
     verified = _metadata_state(store)
-    if _profile_signature(verified) != _profile_signature(merged):
+    if verified != merged:
         raise OSError("旧版 Cookie 档案迁移校验失败，原文件已保留")
     try:
         _archive_legacy_file(legacy_path)
@@ -272,16 +258,16 @@ def save_cookie_profiles(
     *,
     credential_store: CredentialStore | None = None,
     last_selected_credential_id: str = "",
+    removed_credential_id: str = "",
 ) -> None:
-    if credential_store is not None:
-        store = credential_store
-    else:
-        store = JsonCredentialStore(Path(path) if path is not None else None)
+    store = credential_store or JsonCredentialStore(path)
 
-    accounts: list[dict[str, str]] = []
-    credentials: dict[str, str] = {}
+    accounts: list[dict[str, Any]] = []
+    credentials: dict[str, str | None] = {}
     for profile in profiles:
         credential_id = profile.credential_id or f"cookie-{uuid.uuid4().hex}"
+        if credential_id in credentials or credential_id == removed_credential_id:
+            raise ValueError("账号凭据 ID 冲突，无法保存")
         credentials[credential_id] = profile.cookie
         accounts.append(
             {
@@ -296,10 +282,9 @@ def save_cookie_profiles(
             }
         )
 
-    valid_ids = {item["credential_id"] for item in accounts}
     selected_id = (
         last_selected_credential_id
-        if last_selected_credential_id in valid_ids
+        if last_selected_credential_id in credentials
         else ""
     )
     expected = {
@@ -307,11 +292,14 @@ def save_cookie_profiles(
         "last_selected_credential_id": selected_id,
         "accounts": accounts,
     }
+    if removed_credential_id:
+        credentials[removed_credential_id] = None
     store.set_batch(credentials, {COOKIE_PROFILE_METADATA_KEY: expected})
+    metadata, get_credential = store.read_section(COOKIE_PROFILE_METADATA_KEY)
     for credential_id, cookie in credentials.items():
-        if store.get(credential_id) != cookie:
+        if get_credential(credential_id) != (cookie or ""):
             raise OSError("Cookie 凭据写入校验失败")
-    if store.get_metadata(COOKIE_PROFILE_METADATA_KEY) != expected:
+    if metadata != expected:
         raise OSError("Cookie 档案元数据写入校验失败")
     for profile, account in zip(profiles, accounts):
         profile.credential_id = account["credential_id"]

@@ -2,11 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import queue
 import sys
 import threading
 import webbrowser
-from dataclasses import replace
+from dataclasses import fields, replace
 from datetime import datetime
 from time import monotonic, time
 from zoneinfo import ZoneInfo
@@ -31,14 +30,26 @@ from bilibili_drops_miner.automatic_mining import (
     AutomaticAccountCheckResult,
     ScheduledTaskSelection,
     all_task_rewards_claimed,
-    all_tasks_completed,
+    all_watch_progress_finished,
     claimable_reward_task_ids,
+    confirm_claimed_rewards,
+    event_reward_groups,
+    event_reward_task_ids,
+    event_task_labels,
+    read_event_rewards,
     select_scheduled_task_group,
 )
 from bilibili_drops_miner.config import MinerConfig
 from bilibili_drops_miner.credential_store import JsonCredentialStore
 from bilibili_drops_miner.desktop_runtime import SingleInstanceGuard
-from bilibili_drops_miner.domain import ApplicationState, RuntimeHealth, TaskSnapshot
+from bilibili_drops_miner.domain import (
+    ApplicationState,
+    DiscoveredTaskGroup,
+    DiscoveryStatus,
+    RuntimeHealth,
+    TaskSnapshot,
+    reward_nodes,
+)
 from bilibili_drops_miner.gui_parts.app_style import configure_qt_app
 from bilibili_drops_miner.gui_parts.account_sessions import (
     AccountWorkspace,
@@ -66,7 +77,7 @@ from bilibili_drops_miner.gui_parts.concurrency_dialog import (
     PERSISTENT_HIGH_SESSIONS,
     choose_concurrency_boost_mode,
 )
-from bilibili_drops_miner.gui_parts.log_handler import QueueLogHandler
+from bilibili_drops_miner.gui_parts.log_handler import BufferedLogHandler
 from bilibili_drops_miner.gui_parts.main_layout import (
     MainWindowCallbacks,
     build_main_window_layout,
@@ -77,7 +88,7 @@ from bilibili_drops_miner.gui_parts.styles import (
     DISABLED_BUTTON_STYLE,
 )
 from bilibili_drops_miner.gui_parts.task_controller import TaskController
-from bilibili_drops_miner.gui_parts.task_presenter import task_progress_table_rows
+from bilibili_drops_miner.gui_parts.task_presenter import progress_percent, task_progress_table_rows
 from bilibili_drops_miner.gui_parts.update_checker import (
     check_latest_release,
     normalize_version,
@@ -123,6 +134,15 @@ except Exception:
 
 OVERWATCH_ESPORTS_ROOM_ID = 23612045
 AUTOMATIC_STEADY_GUARD_SECONDS = 15 * 60
+# Background re-check delays after a failed task check, and after watching
+# finished with rewards still unclaimed.  Both are capped by the regular
+# schedule so new-task detection is never delayed by them.
+AUTOMATIC_CHECK_RETRY_SECONDS = (120, 300, 900)
+BACKGROUND_CLAIM_RETRY_SECONDS = (60, 300, 900)
+
+
+class _StaleAutomaticCheck(RuntimeError):
+    """A background check whose account state changed before it could act."""
 
 
 def _normalize_version(value: str) -> str:
@@ -140,14 +160,8 @@ class MinerGUI(QMainWindow):
         self.resize(1080, 820)
         self.setMinimumSize(760, 640)
 
-        self.log_queue: "queue.Queue[str]" = queue.Queue()
         self._ui_alive = True
 
-        self._last_verbose: bool | None = None
-        self._task_progress_result: str = ""
-        self._live_watch_time_result: str = ""
-        self._task_progress_pending: bool = False
-        self._task_refresh_trigger_pending: bool = False
         self._cookie_profiles: list[CookieProfile] = []
         self._cookie_profile_loading = False
         self._account_switching = False
@@ -156,9 +170,8 @@ class MinerGUI(QMainWindow):
         self._last_selected_credential_id = ""
         self._last_prompted_cookie = ""
         self._application_state = ApplicationState.IDLE
-        self._latest_task_snapshot = TaskSnapshot()
-        self._pending_start_after_discovery = False
-        self._rediscovery_attempted_for_run = False
+        self._has_claimable_rows = False
+        self._rendered_task_rows = []
         self._automatic_mining_session_ids: set[str] = set()
         self._global_account_defaults = AccountSettings()
         self._exit_requested = False
@@ -166,6 +179,7 @@ class MinerGUI(QMainWindow):
         self.ui_call.connect(self._on_ui_call, Qt.QueuedConnection)
 
         self._build_layout()
+        self._log_handler = BufferedLogHandler(self.log_text.maximumBlockCount())
         self._credential_store = JsonCredentialStore()
         self.browser_actions = BrowserActions(
             parent=self,
@@ -175,14 +189,13 @@ class MinerGUI(QMainWindow):
             set_room_id=self._apply_auto_room_id,
             set_cookie=self._apply_auto_cookie,
             set_task_ids=self._apply_auto_task_ids,
+            show_event_groups=self._show_event_reward_groups,
             get_room_ids=lambda: parse_room_ids(self.rooms_edit.text().strip()),
             get_cookie=lambda: self.cookie_edit.text().strip(),
             set_discovery_status=self._set_discovery_status,
             logger=logging.getLogger(__name__),
         )
-        self._automatic_discovery_service = TaskDiscoveryService(
-            cache_ttl_seconds=0
-        )
+        self._automatic_discovery_service = TaskDiscoveryService()
         self._install_logging()
         self._load_stored_secrets()
         self._load_cookie_profiles()
@@ -255,49 +268,14 @@ class MinerGUI(QMainWindow):
                 export_diagnostics=self.export_diagnostics,
             ),
         )
-        self.cookie_edit = widgets.cookie_edit
-        self.rooms_edit = widgets.rooms_edit
-        self.task_ids_edit = widgets.task_ids_edit
-        self.notify_urls_edit = widgets.notify_urls_edit
-        self.cookie_profile_combo = widgets.cookie_profile_combo
-        self.cookie_remark_edit = widgets.cookie_remark_edit
-        self.threads_spin = widgets.threads_spin
-        self.reconnect_spin = widgets.reconnect_spin
-        self.task_interval_spin = widgets.task_interval_spin
-        self.verbose_check = widgets.verbose_check
-        self.disable_task_notify_check = widgets.disable_task_notify_check
-        self.progress_bar = widgets.progress_bar
-        self.task_table = widgets.task_table
-        self.log_text = widgets.log_text
-        self.settings_dialog = widgets.settings_dialog
-        self.settings_tabs = widgets.settings_tabs
-        self.settings_button = widgets.settings_button
-        self.claim_rewards_btn = widgets.claim_rewards_btn
-        self.start_btn = widgets.start_btn
-        self.boost_concurrency_btn = widgets.boost_concurrency_btn
-        self.apply_all_switch = widgets.apply_all_switch
-        self.auto_mining_description = widgets.auto_mining_description
-        self.concurrency_mode_combo = widgets.concurrency_mode_combo
-        self.minimize_to_tray_check = widgets.minimize_to_tray_check
-        self.close_to_tray_check = widgets.close_to_tray_check
-        self.auto_check_updates_check = widgets.auto_check_updates_check
-        self.discover_btn = widgets.discover_btn
-        self.overwatch_esports_btn = widgets.overwatch_esports_btn
-        self.cookie_reveal_btn = widgets.cookie_reveal_btn
-        self.save_cookie_profile_btn = widgets.save_cookie_profile_btn
-        self.delete_cookie_profile_btn = widgets.delete_cookie_profile_btn
-        self.notify_reveal_btn = widgets.notify_reveal_btn
-        self.runtime_state_label = widgets.runtime_state_label
-        self.runtime_detail_label = widgets.runtime_detail_label
-        self.discovery_status_label = widgets.discovery_status_label
-        self.watch_time_label = widgets.watch_time_label
+        # MainWindowWidgets is the typed inventory used by the layout and controllers.
+        for widget in fields(widgets):
+            setattr(self, widget.name, getattr(widgets, widget.name))
+
         self.cookie_edit.editingFinished.connect(self._prompt_save_new_cookie)
-        self.rooms_edit.editingFinished.connect(
-            self._on_runtime_inputs_changed
-        )
-        self.task_ids_edit.editingFinished.connect(
-            self._on_runtime_inputs_changed
-        )
+        self.verbose_check.toggled.connect(self._install_logging)
+        self.rooms_edit.editingFinished.connect(self._on_runtime_inputs_changed)
+        self.task_ids_edit.editingFinished.connect(self._on_runtime_inputs_changed)
         self.apply_all_switch.toggled.connect(
             self._on_apply_all_scope_changed
         )
@@ -338,12 +316,17 @@ class MinerGUI(QMainWindow):
 
         def _get_tasks() -> list[str]:
             current = _get_session()
+            if current and current.event_groups:
+                return list(event_task_labels(current.event_groups))
             return parse_task_ids(current.task_ids_text) if current else []
 
         session.task_controller = TaskController(
-            get_cookie=lambda: (_get_session().cookie if _get_session() else ""),
+            get_cookie=lambda: current.cookie if (current := _get_session()) else "",
             get_room_ids=_get_rooms,
             get_task_ids=_get_tasks,
+            get_event_groups=lambda: session.event_groups,
+            confirmed_event_rewards=session.confirmed_event_rewards,
+            get_generation=lambda: session.configuration_generation,
             show_warning=lambda title, message: self._show_session_warning(
                 session_id, title, message
             ),
@@ -351,7 +334,7 @@ class MinerGUI(QMainWindow):
                 session_id, text
             ),
             set_task_snapshot=lambda snapshot: self._apply_session_task_snapshot(
-                session_id, snapshot
+                session_id, snapshot, from_refresh=True,
             ),
             set_live_watch_time_text=lambda text: self._set_session_live_watch_time_text(
                 session_id, text
@@ -371,6 +354,7 @@ class MinerGUI(QMainWindow):
             and self._automatic_mining_session_ids
         ):
             self._automatic_mining_session_ids.add(session.session_id)
+            session.monitoring_generation += 1
             session.automation_state = AutomationState.ARMED
             session.automatic_guard_started_at = monotonic()
             session.next_automatic_check_at = 0.0
@@ -379,10 +363,8 @@ class MinerGUI(QMainWindow):
     def _show_session_warning(self, session_id: str, title: str, message: str) -> None:
         if session_id == self._active_session_id:
             self._show_warning(title, message)
-        else:
-            logging.getLogger(__name__).warning(
-                "账号 %s: %s", self._account_sessions[session_id].uid, message
-            )
+        elif session := self._account_sessions.get(session_id):
+            logging.getLogger(__name__).warning("账号 %s: %s", session.uid, message)
 
     def _capture_active_session(
         self,
@@ -414,62 +396,45 @@ class MinerGUI(QMainWindow):
         session.concurrency_mode = str(
             self.concurrency_mode_combo.currentData() or "fixed"
         )
-        session.application_state = self._application_state
-        session.latest_task_snapshot = self._latest_task_snapshot
-        session.task_progress_result = self._task_progress_result
-        session.live_watch_time_result = self._live_watch_time_result
-        session.pending_start_after_discovery = self._pending_start_after_discovery
-        session.rediscovery_attempted_for_run = self._rediscovery_attempted_for_run
         session.discovery_status_text = self.discovery_status_label.text()
         if (
             previous_cookie != session.cookie
             or previous_rooms != session.rooms_text
             or previous_task_ids != session.task_ids_text
         ):
+            had_event_rewards = bool(session.event_groups)
+            if previous_rooms != session.rooms_text or previous_task_ids != session.task_ids_text:
+                session.event_groups = ()
             session.bump_configuration_generation()
+            if had_event_rewards:
+                self._clear_stale_task_view(session)
 
     @staticmethod
     def _account_settings_from_session(
         session: AccountWorkspace,
     ) -> AccountSettings:
-        return AccountSettings(
-            rooms_text=session.rooms_text,
-            thread_count=session.thread_count,
-            reconnect_delay_seconds=session.reconnect_delay_seconds,
-            task_query_interval_seconds=session.task_query_interval_seconds,
-            notify_on_task_complete=session.notify_on_task_complete,
-            concurrency_mode=session.concurrency_mode,
-        )
+        return AccountSettings(**{field.name: getattr(session, field.name) for field in fields(AccountSettings)})
 
     @staticmethod
     def _apply_account_settings(
         session: AccountWorkspace,
         settings: AccountSettings,
     ) -> None:
-        session.rooms_text = settings.rooms_text
-        session.thread_count = settings.thread_count
-        session.reconnect_delay_seconds = settings.reconnect_delay_seconds
-        session.task_query_interval_seconds = (
-            settings.task_query_interval_seconds
-        )
-        session.notify_on_task_complete = settings.notify_on_task_complete
-        session.concurrency_mode = settings.concurrency_mode
+        for field in fields(settings):
+            setattr(session, field.name, getattr(settings, field.name))
 
-    def _sync_cookie_profile_settings(self, profiles: list[CookieProfile]) -> None:
+    def _sync_cookie_profile_settings(
+        self, profiles: list[CookieProfile], edited_id: str = ""
+    ) -> None:
+        saved = {
+            (session.credential_id, session.cookie): session
+            for session in self._account_sessions.values()
+            if session.account_settings_saved and not session.temporary
+        }
         for profile in profiles:
-            session = next(
-                (
-                    item
-                    for item in self._account_sessions.values()
-                    if item.cookie == profile.cookie
-                ),
-                None,
-            )
-            if session is None or not session.account_settings_saved:
-                continue
-            profile.settings = self._account_settings_from_session(
-                session
-            ).to_mapping()
+            session = saved.get((profile.credential_id, profile.cookie))
+            if session is not None and profile.credential_id != edited_id:
+                profile.settings = self._account_settings_from_session(session).to_mapping()
 
     def _restore_active_session(self) -> None:
         session = self._active_session
@@ -491,19 +456,9 @@ class MinerGUI(QMainWindow):
             self.disable_task_notify_check.setChecked(
                 not session.notify_on_task_complete
             )
-            self._application_state = session.application_state
-            self._latest_task_snapshot = session.latest_task_snapshot
-            self._task_progress_result = session.task_progress_result
-            self._live_watch_time_result = session.live_watch_time_result
-            self._pending_start_after_discovery = (
-                session.pending_start_after_discovery
-            )
-            self._rediscovery_attempted_for_run = (
-                session.rediscovery_attempted_for_run
-            )
             self.discovery_status_label.setText(session.discovery_status_text)
             self._set_discovery_status_style(session.discovery_status_error)
-            self._render_runtime_health(session.runtime_health)
+            self._render_runtime_health(replace(session.runtime_health, state=session.application_state))
             self._render_task_snapshot(session.latest_task_snapshot)
             if (
                 not session.latest_task_snapshot.error
@@ -535,7 +490,6 @@ class MinerGUI(QMainWindow):
             return
         self.browser_actions.cancel_discovery()
         if self._application_state == ApplicationState.DISCOVERING:
-            self._pending_start_after_discovery = False
             self._set_discovery_status("任务识别已取消", False)
         self._capture_active_session(preserve_account_fields=preserve_account_fields)
         self._active_session_id = session_id
@@ -602,10 +556,10 @@ class MinerGUI(QMainWindow):
             },
             "last_heartbeat_at": health.last_heartbeat_at,
             "last_error": redact_sensitive_text(health.last_error),
-            "task_count": len(self._latest_task_snapshot.progresses),
-            "task_completed_count": self._latest_task_snapshot.completed_count,
-            "task_refreshed_at": self._latest_task_snapshot.refreshed_at,
-            "task_error": redact_sensitive_text(self._latest_task_snapshot.error),
+            "task_count": len(self._active_session.latest_task_snapshot.progresses),
+            "task_completed_count": self._active_session.latest_task_snapshot.completed_count,
+            "task_refreshed_at": self._active_session.latest_task_snapshot.refreshed_at,
+            "task_error": redact_sensitive_text(self._active_session.latest_task_snapshot.error),
             "secrets_redacted": True,
         }
         try:
@@ -617,11 +571,10 @@ class MinerGUI(QMainWindow):
     # ---------- logging / cross-thread ----------
 
     def _install_logging(self) -> None:
-        queue_handler = QueueLogHandler(self.log_queue)
         setup_logging(
             verbose=self.verbose_check.isChecked(),
             no_color=True,
-            extra_handlers=[queue_handler],
+            extra_handlers=[self._log_handler],
         )
 
     def _post_ui_task(self, callback, *args, **kwargs) -> None:
@@ -642,27 +595,16 @@ class MinerGUI(QMainWindow):
     def _flush_log_queue(self) -> None:
         if not self._ui_alive:
             return
-        # Drain the log queue in a single batch; appendPlainText per line is
-        # still cheap for the 120ms tick, far cheaper than canvas redraws.
-        lines: list[str] = []
-        while True:
-            try:
-                lines.append(self.log_queue.get_nowait())
-            except queue.Empty:
-                break
+        lines = self._log_handler.drain()
         if lines:
             scroll_bar = self.log_text.verticalScrollBar()
             scroll_value = scroll_bar.value()
             self.log_text.appendPlainText("\n".join(lines))
             scroll_bar.setValue(min(scroll_value, scroll_bar.maximum()))
 
-        if self._task_progress_pending:
-            self._task_progress_pending = False
+        if self._active_session.task_progress_pending:
+            self._active_session.task_progress_pending = False
             self._show_task_message(self._build_task_progress_text())
-
-        if self._task_refresh_trigger_pending:
-            self._task_refresh_trigger_pending = False
-            self.refresh_tasks(manual=False)
 
     # ---------- message helpers (main thread only) ----------
 
@@ -847,18 +789,19 @@ class MinerGUI(QMainWindow):
         else:
             self._credential_store.delete("notification-urls")
 
-    def _write_cookie_profiles(self) -> None:
+    def _write_cookie_profiles(self, *, edited_id: str = "", removed_id: str = "") -> None:
         if not self._cookie_profiles_writable:
             raise OSError("账号档案加载失败，已保留原档案；请修复后重新打开程序")
         profiles = [
             replace(profile, settings=dict(profile.settings))
             for profile in self._cookie_profiles
         ]
-        self._sync_cookie_profile_settings(profiles)
+        self._sync_cookie_profile_settings(profiles, edited_id)
         save_cookie_profiles(
             profiles,
             credential_store=self._credential_store,
             last_selected_credential_id=self._last_selected_credential_id,
+            removed_credential_id=removed_id,
         )
         self._cookie_profiles = profiles
 
@@ -903,7 +846,7 @@ class MinerGUI(QMainWindow):
             )
             for idx, session in enumerate(sessions):
                 self.cookie_profile_combo.addItem(
-                    session.selector_label,
+                    self._selector_label(session),
                     session.session_id,
                 )
                 self.cookie_profile_combo.setItemData(
@@ -918,16 +861,16 @@ class MinerGUI(QMainWindow):
         finally:
             self._cookie_profile_loading = False
 
+    def _selector_label(self, session: AccountWorkspace) -> str:
+        return session.selector_label_for(
+            monitoring=session.session_id in self._automatic_mining_session_ids
+        )
+
     def _update_account_selector_label(self, session: AccountWorkspace) -> None:
-        for index in range(self.cookie_profile_combo.count()):
-            if self.cookie_profile_combo.itemData(index) == session.session_id:
-                self.cookie_profile_combo.setItemText(index, session.selector_label)
-                self.cookie_profile_combo.setItemData(
-                    index,
-                    session.hint_text,
-                    Qt.ToolTipRole,
-                )
-                break
+        index = self.cookie_profile_combo.findData(session.session_id)
+        if index >= 0:
+            self.cookie_profile_combo.setItemText(index, self._selector_label(session))
+            self.cookie_profile_combo.setItemData(index, session.hint_text, Qt.ToolTipRole)
 
     def _selected_cookie_profile_index(self) -> int | None:
         credential_id = self._active_session.credential_id
@@ -935,9 +878,6 @@ class MinerGUI(QMainWindow):
             if credential_id and profile.credential_id == credential_id:
                 return index
         return None
-
-    def _has_cookie_profile(self, cookie: str) -> bool:
-        return any(profile.cookie == cookie for profile in self._cookie_profiles)
 
     def _cookie_profile_index_for_uid(self, uid: str) -> int | None:
         uid = uid.strip()
@@ -1147,7 +1087,7 @@ class MinerGUI(QMainWindow):
 
         try:
             self._last_selected_credential_id = profile.credential_id
-            self._write_cookie_profiles()
+            self._write_cookie_profiles(edited_id=profile.credential_id)
         except Exception as exc:
             self._cookie_profiles = old_profiles
             self._last_selected_credential_id = old_last_selected
@@ -1179,54 +1119,35 @@ class MinerGUI(QMainWindow):
             self._show_warning("运行中", "请先停止这个账号的挂机，再删除档案。")
             return
 
-        target_index = self._selected_cookie_profile_index()
-        profile = (
-            self._cookie_profiles[target_index]
-            if target_index is not None
-            else None
-        )
-        old_profiles = list(self._cookie_profiles)
-        old_last_selected = self._last_selected_credential_id
-        if target_index is not None and not self._backup_cookie_profiles("delete"):
-            return
-        try:
-            if target_index is not None:
-                self._cookie_profiles.pop(target_index)
-                if self._last_selected_credential_id == session.credential_id:
-                    self._last_selected_credential_id = (
-                        self._cookie_profiles[0].credential_id
-                        if self._cookie_profiles
-                        else ""
-                    )
-                self._write_cookie_profiles()
-                if profile and profile.credential_id:
-                    self._credential_store.delete(profile.credential_id)
+        index = self._selected_cookie_profile_index()
+        profile = self._cookie_profiles[index] if index is not None else None
+        if profile is not None:
+            if not self._backup_cookie_profiles("delete"):
+                return
+            old_selection = self._last_selected_credential_id
+            self._cookie_profiles.pop(index)
+            if old_selection == profile.credential_id:
+                self._last_selected_credential_id = (
+                    self._cookie_profiles[0].credential_id if self._cookie_profiles else ""
+                )
+            try:
+                self._write_cookie_profiles(removed_id=profile.credential_id)
+            except Exception as exc:
+                self._cookie_profiles.insert(index, profile)
+                self._last_selected_credential_id = old_selection
+                self._show_error("删除Cookie失败", str(exc))
+                return
 
-            self._account_sessions.pop(session.session_id, None)
-            self._automatic_mining_session_ids.discard(session.session_id)
-            if not self._account_sessions:
-                self._register_account_session(AccountWorkspace.temporary_account())
-            next_session = next(
-                (
-                    item
-                    for item in self._account_sessions.values()
-                    if item.credential_id == self._last_selected_credential_id
-                ),
-                next(iter(self._account_sessions.values())),
-            )
-            self._active_session_id = next_session.session_id
-            self._refresh_cookie_profile_combo(
-                selected_session_id=next_session.session_id
-            )
-            self._restore_active_session()
-            logging.getLogger(__name__).info(
-                "已删除账号: %s",
-                profile.remark if profile else "临时账号",
-            )
-        except Exception as exc:
-            self._cookie_profiles = old_profiles
-            self._last_selected_credential_id = old_last_selected
-            self._show_error("删除Cookie失败", str(exc))
+        del self._account_sessions[session.session_id]
+        self._automatic_mining_session_ids.discard(session.session_id)
+        if not self._account_sessions:
+            self._register_account_session(AccountWorkspace.temporary_account())
+        selected = self._session_for_credential(self._last_selected_credential_id)
+        next_session = selected or next(iter(self._account_sessions.values()))
+        self._active_session_id = next_session.session_id
+        self._refresh_cookie_profile_combo(selected_session_id=next_session.session_id)
+        self._restore_active_session()
+        logging.getLogger(__name__).info("已删除账号: %s", profile.remark if profile else "临时账号")
 
     # ---------- update check ----------
 
@@ -1290,7 +1211,11 @@ class MinerGUI(QMainWindow):
             thread_count=thread_count,
             reconnect_delay_seconds=session.reconnect_delay_seconds,
             enable_web_heartbeat=True,
-            task_ids=parse_task_ids(session.task_ids_text.strip()),
+            task_ids=(
+                list(event_reward_task_ids(session.event_groups))
+                if session.event_groups
+                else parse_task_ids(session.task_ids_text.strip())
+            ),
             task_query_interval_seconds=session.task_query_interval_seconds,
             notify_urls=parse_notification_urls(self.notify_urls_edit.text().strip()),
             notify_on_task_complete=session.notify_on_task_complete,
@@ -1333,7 +1258,14 @@ class MinerGUI(QMainWindow):
         interactive: bool,
         automatic: bool = False,
         automatic_start_in_steady_mode: bool = False,
+        continue_completed: bool = False,
     ) -> bool:
+        """Start watch connections for one account.
+
+        ``continue_completed`` is the user's explicit confirmation to keep
+        watching a task set already finished today; only then is the
+        automatic end-of-watch shutdown suppressed for this run.
+        """
         logger = logging.getLogger(__name__)
         session_id = session.session_id
         if session.controller.is_running:
@@ -1357,8 +1289,9 @@ class MinerGUI(QMainWindow):
             )
             config.validate()
             completion_key = self._completion_run_key(config.task_ids)
-            session.completion_auto_stop_bypass = bool(
-                not automatic
+            continuing_completed = bool(
+                continue_completed
+                and not automatic
                 and completion_key is not None
                 and session.completion_auto_stop_key == completion_key
             )
@@ -1405,16 +1338,25 @@ class MinerGUI(QMainWindow):
                 config,
                 logger=logger,
                 on_health=lambda health: self._post_ui_task(
-                    self._apply_session_runtime_health, session_id, health
+                    self._apply_session_runtime_health, session_id, health, runtime_generation
                 ),
                 on_task_snapshot=lambda snapshot: self._post_ui_task(
-                    self._apply_session_task_snapshot, session_id, snapshot
+                    self._apply_session_task_snapshot, session_id, snapshot, runtime_generation
                 ),
                 on_rewards_settled=lambda task_ids: self._post_ui_task(
                     self._stop_runtime_after_rewards_claimed,
                     session_id,
                     task_ids,
                     runtime_generation,
+                ),
+                on_watch_completed=lambda task_ids, rewards_settled: (
+                    self._post_ui_task(
+                        self._stop_runtime_after_watch_completed,
+                        session_id,
+                        task_ids,
+                        rewards_settled,
+                        runtime_generation,
+                    )
                 ),
                 request_coordinator=session.request_coordinator,
             )
@@ -1446,27 +1388,29 @@ class MinerGUI(QMainWindow):
             ),
             concurrency_detail=(
                 (
-                    "后台已守候至少 15 分钟，新任务先以每房间 2 个会话启动"
+                    "后台已守候至少 15 分钟，新任务先以每房间 1 个连接开始"
                     if config.automatic_start_in_steady_mode
                     else (
-                        f"自动并发从每房间 {config.thread_count} 个会话"
-                        "启动并收集任务进度"
+                        f"自动调节：从每房间 {config.thread_count} 个连接开始，"
+                        "3 分钟内进度增加不足 16 时降为 1 个"
                     )
                 )
                 if config.concurrency_mode == "automatic"
                 else (
-                    f"手动加速：每房间固定 {config.thread_count} 个会话"
+                    f"手动加速：每房间固定 {config.thread_count} 个连接"
                     if session.runtime_concurrency_override is not None
-                    else f"固定并发：每房间 {config.thread_count} 个会话"
+                    else f"固定连接数：每房间 {config.thread_count} 个"
                 )
             ),
         )
-        session.pending_start_after_discovery = False
         session.rediscovery_attempted_for_run = False
+        session.completion_auto_stop_bypass = continuing_completed
+        session.task_phase = (
+            TaskPhase.COMPLETED if continuing_completed else TaskPhase.ACTIVE
+        )
+        session.automation_status_text = ""
         if session_id == self._active_session_id:
             self._set_application_state(ApplicationState.STARTING)
-            self._pending_start_after_discovery = False
-            self._rediscovery_attempted_for_run = False
         logger.info(
             "账号 UID %s 的掉宝助手已启动（所有者: %s，触发: %s）",
             session.uid or "未知",
@@ -1477,17 +1421,13 @@ class MinerGUI(QMainWindow):
                 else "后台立即启动" if automatic else "用户手动启动"
             ),
         )
-        if session.completion_auto_stop_bypass:
+        if continuing_completed:
             message = (
-                "平台此前已把这组当天奖励判定为全部领取；"
-                "已按你的要求继续挂机，本次不会自动暂停，请手动停止"
+                "这组任务今天已完成观看；已按你的确认继续观看，"
+                "本次不会自动结束，请在需要时手动停止"
             )
-            session.discovery_status_text = message
+            session.automation_status_text = message
             logger.warning("账号 UID %s：%s", session.uid or "未知", message)
-            if interactive:
-                self._show_info("继续挂机", message)
-            if session_id == self._active_session_id:
-                self._set_discovery_status(message, False)
         if not config.task_ids:
             message = "未识别任务，已直接开始挂机；任务进度和自动领奖暂不可用"
             session.discovery_status_text = message
@@ -1495,20 +1435,22 @@ class MinerGUI(QMainWindow):
                 self._set_discovery_status(message, False)
                 self._show_task_message(message)
             logger.info(message)
-        if session_id == self._active_session_id:
-            self._start_progress_animation()
         self._update_global_run_controls()
         return True
 
     def stop(self) -> None:
+        """Stop watching and background monitoring for the current account."""
         self._capture_active_session()
-        self._stop_continuous_scope((self._active_session,))
+        self._stop_continuous_scope(
+            (self._active_session,),
+            disable_monitoring=True,
+        )
+        self._update_global_run_controls()
 
     def _stop_account_session(self, session: AccountWorkspace) -> None:
         logger = logging.getLogger(__name__)
         is_active = session.session_id == self._active_session_id
         if is_active:
-            self._stop_progress_animation()
             self._task_refresh_timer.stop()
             self._live_watch_time_timer.stop()
         session.task_controller.stop_live_watch_time()
@@ -1519,12 +1461,16 @@ class MinerGUI(QMainWindow):
                 self._set_application_state(ApplicationState.STOPPING)
             self._stop_poll_timer.start()
         elif result == "not_running":
+            session.runtime_generation += 1
             session.application_state = ApplicationState.IDLE
+            session.runtime_health = RuntimeHealth()
             session.run_owner = RunOwner.NONE
             session.runtime_concurrency_override = None
             if is_active:
-                self._set_application_state(ApplicationState.IDLE)
-        self._refresh_cookie_profile_combo(selected_session_id=session.session_id)
+                self._render_runtime_health(session.runtime_health)
+        # Only relabel: re-selecting here would show a background account in
+        # the selector while the form still edits the active one.
+        self._update_account_selector_label(session)
         self._update_global_run_controls()
 
     def start_all(self) -> None:
@@ -1536,20 +1482,7 @@ class MinerGUI(QMainWindow):
             if not session.cookie.strip():
                 skipped += 1
                 continue
-            if not session.rooms_text.strip():
-                session.rooms_text = template.rooms_text
-                session.task_ids_text = template.task_ids_text
-                session.thread_count = template.thread_count
-                session.reconnect_delay_seconds = (
-                    template.reconnect_delay_seconds
-                )
-                session.task_query_interval_seconds = (
-                    template.task_query_interval_seconds
-                )
-                session.notify_on_task_complete = (
-                    template.notify_on_task_complete
-                )
-                session.concurrency_mode = template.concurrency_mode
+            self._seed_session_runtime_config(session, template)
             if self._start_account_session(session, interactive=False):
                 started += 1
             else:
@@ -1562,10 +1495,17 @@ class MinerGUI(QMainWindow):
         self._update_global_run_controls()
 
     def stop_all(self) -> None:
+        """Stop every account, including background monitoring.
+
+        Leaving monitoring armed here would let the next background check
+        restart watching right after the user asked everything to stop.
+        """
         self._capture_active_session()
-        for session in tuple(self._account_sessions.values()):
-            self._stop_account_session(session)
-        logging.getLogger(__name__).info("已请求停止全部账号")
+        self._stop_continuous_scope(
+            tuple(self._account_sessions.values()),
+            disable_monitoring=True,
+        )
+        self._update_global_run_controls()
 
     def _scope_sessions(self) -> tuple[AccountWorkspace, ...]:
         if self.apply_all_switch.isChecked():
@@ -1599,16 +1539,45 @@ class MinerGUI(QMainWindow):
         )
 
     def toggle_run_scope(self) -> None:
+        """Primary action: start, or stop watching *and* monitoring.
+
+        A stop always disarms background monitoring for the scope, so a
+        stopped account can never be restarted by the next background check.
+        """
         self._capture_active_session()
         sessions = self._scope_sessions()
-        if any(session.controller.is_running for session in sessions):
-            self._stop_continuous_scope(sessions)
+        if any(
+            session.controller.is_running
+            or session.session_id in self._automatic_mining_session_ids
+            for session in sessions
+        ):
+            self._stop_continuous_scope(sessions, disable_monitoring=True)
         else:
             self._start_continuous_scope(
                 sessions,
                 interactive=len(sessions) == 1,
             )
         self._update_global_run_controls()
+
+    def _watch_already_completed_today(self, session: AccountWorkspace) -> bool:
+        key = self._completion_run_key(parse_task_ids(session.task_ids_text))
+        return key is not None and session.completion_auto_stop_key == key
+
+    def _confirm_continue_completed_watch(self) -> bool:
+        msg = QMessageBox(self)
+        msg.setIcon(QMessageBox.Question)
+        msg.setWindowTitle("今日任务已完成")
+        msg.setText("这组任务今天已经完成观看。")
+        msg.setInformativeText(
+            "后台检测会继续等待新任务，并自动重试领取尚未领取的奖励。\n"
+            "如果你确认进度判断有误，可以继续观看；继续观看不会自动结束，"
+            "需要手动停止。"
+        )
+        monitor_button = msg.addButton("只保持后台检测", QMessageBox.AcceptRole)
+        continue_button = msg.addButton("仍然继续观看", QMessageBox.ActionRole)
+        msg.setDefaultButton(monitor_button)
+        msg.exec()
+        return msg.clickedButton() == continue_button
 
     def _start_continuous_scope(
         self,
@@ -1627,20 +1596,73 @@ class MinerGUI(QMainWindow):
             session.automation_state = AutomationState.ARMED
             session.next_automatic_check_at = 0.0
             self._automatic_mining_session_ids.add(session.session_id)
+            session.monitoring_generation += 1
         for session in sessions:
+            session.automation_status_text = ""
+            try:
+                first_room = parse_room_ids(session.rooms_text)[:1]
+            except ValueError:
+                first_room = []
+            if session.event_groups:
+                session.controller.update_task_ids(
+                    list(event_reward_task_ids(session.event_groups))
+                )
+                started = self._start_account_session(
+                    session,
+                    interactive=interactive,
+                )
+                session.automation_status_text = (
+                    "已用原版挂机跟踪各赛日计时；"
+                    "计时增加或出现新奖励时自动提高心跳"
+                    if started or session.controller.is_running
+                    else "正在检查登录状态，确认后启动原版挂机"
+                )
+                continue
+            # A fresh Overwatch room needs the published reward series before
+            # the original runtime can poll every event day.
+            discover_event = (
+                first_room == [OVERWATCH_ESPORTS_ROOM_ID]
+                and not session.task_ids_text
+                and session.login_state == LoginState.VALID
+                and session.cookie.strip()
+            )
+            if discover_event:
+                session.automation_status_text = "正在检查各赛日的观赛计时和可领奖励"
+                continue
+            continue_completed = False
+            if self._watch_already_completed_today(session):
+                if interactive:
+                    continue_completed = self._confirm_continue_completed_watch()
+                if not continue_completed:
+                    # Monitoring stays armed: it watches for new tasks and
+                    # retries pending reward claims without reconnecting.
+                    session.task_phase = TaskPhase.COMPLETED
+                    session.automation_status_text = (
+                        "这组任务今天已完成观看，未重新连接；"
+                        "后台继续监测新任务并重试领取未领奖励"
+                    )
+                    logging.getLogger(__name__).info(
+                        "账号 UID %s 今日任务已完成，仅开启后台检测",
+                        session.uid or "未知",
+                    )
+                    continue
             started = self._start_account_session(
                 session,
                 interactive=interactive,
+                continue_completed=continue_completed,
             )
             if started or session.login_state == LoginState.CHECKING:
                 continue
             self._automatic_mining_session_ids.discard(session.session_id)
+            session.monitoring_generation += 1
             session.automatic_guard_started_at = None
             session.automation_state = AutomationState.OFF
         logging.getLogger(__name__).info(
-            "持续挂机已开启，作用范围：%s；全部领奖后关闭观看线程并保留任务检测",
+            "已处理启动请求，监测范围：%s",
             "所有账号" if len(sessions) > 1 else "当前账号",
         )
+        self._update_global_run_controls()
+        self._render_status_panel()
         QTimer.singleShot(0, self._automatic_mining_tick)
 
     def _stop_continuous_scope(
@@ -1655,23 +1677,29 @@ class MinerGUI(QMainWindow):
         stopped = 0
         for session in sessions:
             if disable_monitoring:
+                session.monitoring_generation += 1
                 session.automatic_guard_started_at = None
+                session.automatic_check_pending = False
                 session.automation_state = AutomationState.OFF
+                session.automation_status_text = ""
             elif session.session_id in self._automatic_mining_session_ids:
                 session.automation_state = AutomationState.ARMED
             if session.controller.is_running:
                 self._stop_account_session(session)
                 stopped += 1
+            else:
+                self._update_account_selector_label(session)
         logging.getLogger(__name__).info(
-            "%s，作用范围：%s；已请求停止 %s 个账号的观看会话",
+            "%s，作用范围：%s；已请求停止 %s 个账号的观看连接",
             (
-                "任务监测与观看会话已停止"
+                "观看与后台检测已停止"
                 if disable_monitoring
-                else "观看会话已停止，后台任务监测继续运行"
+                else "观看连接已停止，后台检测继续运行"
             ),
             "所有账号" if len(sessions) > 1 else "当前账号",
             stopped,
         )
+        self._render_status_panel()
 
     def toggle_background_auto_scope(self) -> None:
         """Compatibility alias for the v2.0 two-button interface."""
@@ -1871,15 +1899,8 @@ class MinerGUI(QMainWindow):
     ) -> None:
         if session.rooms_text.strip():
             return
-        session.rooms_text = template.rooms_text
         session.task_ids_text = template.task_ids_text
-        session.thread_count = template.thread_count
-        session.reconnect_delay_seconds = template.reconnect_delay_seconds
-        session.task_query_interval_seconds = (
-            template.task_query_interval_seconds
-        )
-        session.notify_on_task_complete = template.notify_on_task_complete
-        session.concurrency_mode = template.concurrency_mode
+        MinerGUI._apply_account_settings(session, MinerGUI._account_settings_from_session(template))
 
     def _automatic_mining_tick(self) -> None:
         if not self._automatic_mining_session_ids or not self._ui_alive:
@@ -1896,24 +1917,32 @@ class MinerGUI(QMainWindow):
                 or now_epoch < session.next_automatic_check_at
             ):
                 continue
-            if not session.cookie.strip() or not session.rooms_text.strip():
+            blocked_reason = ""
+            room_ids: list[int] = []
+            if not session.cookie.strip():
+                blocked_reason = "缺少登录信息，请先扫码登录"
+            elif not session.rooms_text.strip():
+                blocked_reason = "还没有填写直播间"
+            elif session.login_state == LoginState.INVALID:
+                blocked_reason = "登录已失效，请重新扫码登录"
+            else:
+                try:
+                    room_ids = parse_room_ids(session.rooms_text)
+                except ValueError as exc:
+                    logging.getLogger(__name__).warning(
+                        "账号 UID %s 自动挂机配置错误: %s",
+                        session.uid or "未知",
+                        exc,
+                    )
+                    blocked_reason = f"直播间填写有误：{exc}"
+                if not room_ids and not blocked_reason:
+                    blocked_reason = "还没有填写直播间"
+            if blocked_reason:
                 session.next_automatic_check_at = now_epoch + 15 * 60
-                continue
-            if session.login_state == LoginState.INVALID:
-                session.next_automatic_check_at = now_epoch + 15 * 60
-                continue
-            try:
-                room_ids = parse_room_ids(session.rooms_text)
-            except ValueError as exc:
-                logging.getLogger(__name__).warning(
-                    "账号 UID %s 自动挂机配置错误: %s",
-                    session.uid or "未知",
-                    exc,
+                session.automation_status_text = (
+                    f"后台检测暂时无法检查：{blocked_reason}；"
+                    "到下次检查时间再试"
                 )
-                session.next_automatic_check_at = now_epoch + 15 * 60
-                continue
-            if not room_ids:
-                session.next_automatic_check_at = now_epoch + 15 * 60
                 continue
             session.automatic_check_inflight = True
             session.automation_state = AutomationState.CHECKING
@@ -1922,6 +1951,7 @@ class MinerGUI(QMainWindow):
             room_id = room_ids[0]
             runtime_running = session.controller.is_running
             generation = session.configuration_generation
+            monitoring_generation = session.monitoring_generation
             threading.Thread(
                 target=self._run_automatic_account_check,
                 args=(
@@ -1931,9 +1961,27 @@ class MinerGUI(QMainWindow):
                     room_id,
                     runtime_running,
                 ),
+                kwargs={
+                    "notify_urls": (
+                        tuple(
+                            parse_notification_urls(
+                                self.notify_urls_edit.text().strip()
+                            )
+                        )
+                        if session.notify_on_task_complete
+                        else ()
+                    ),
+                    "account_label": (
+                        session.remark.strip()
+                        or (f"UID {session.uid}" if session.uid else "未识别账号")
+                    ),
+                    "room_ids": tuple(room_ids),
+                    "monitoring_generation": monitoring_generation,
+                },
                 daemon=True,
                 name=f"auto-mining-check-{session.uid or 'unknown'}",
             ).start()
+        self._render_status_panel()
 
     def _run_automatic_account_check(
         self,
@@ -1942,85 +1990,148 @@ class MinerGUI(QMainWindow):
         cookie: str,
         room_id: int,
         runtime_running: bool,
+        *,
+        notify_urls: tuple[str, ...] = (),
+        account_label: str = "",
+        room_ids: tuple[int, ...] = (),
+        monitoring_generation: int | None = None,
     ) -> None:
+        claim_attempted = 0
+        claimed_ids: list[str] = []
+        claimable_ids: list[str] = []
+        no_selection = ScheduledTaskSelection(None, "none", 15 * 60)
+        selection = no_selection
+        event_groups: tuple[DiscoveredTaskGroup, ...] = ()
+        timer_minutes = None
+        checked_on = None
+        session = self._account_sessions.get(session_id)
+        if monitoring_generation is None:
+            monitoring_generation = (
+                session.monitoring_generation if session is not None else -1
+            )
         try:
             discovery = self._automatic_discovery_service.discover(
                 room_id,
                 timeout_seconds=15,
                 headless=True,
                 cookie=cookie,
-                force_refresh=True,
+                force_refresh=not (session and session.event_groups),
             )
             now = datetime.now(ZoneInfo("Asia/Shanghai"))
-            selection = select_scheduled_task_group(
-                discovery.groups,
-                now=now,
-            )
-            if selection.group is None:
+            checked_on = now.date()
+            discovery_status = getattr(discovery, "status", None)
+            discovery_failed = discovery_status in {
+                DiscoveryStatus.ERROR,
+                DiscoveryStatus.TIMEOUT,
+                DiscoveryStatus.NO_BROWSER,
+                DiscoveryStatus.CANCELLED,
+            }
+            groups = discovery.groups
+            if not groups and session and discovery_status in {
+                DiscoveryStatus.ERROR, DiscoveryStatus.TIMEOUT, DiscoveryStatus.NO_BROWSER, DiscoveryStatus.OFFLINE,
+            }:
+                groups = session.event_groups
+            event_groups = event_reward_groups(groups)
+            selection = select_scheduled_task_group(groups, now=now)
+            if not event_groups and selection.group is None:
                 result = AutomaticAccountCheckResult(
                     session_id=session_id,
                     selection=selection,
                     generation=generation,
-                    error=discovery.message or "未发现可调度任务",
+                    error=(
+                        discovery.message or "任务识别失败"
+                        if discovery_failed
+                        or (discovery_status is None and selection.phase != "expired")
+                        else ""
+                    ),
                 )
-            elif selection.phase == "future":
+            elif not event_groups and selection.phase == "future":
                 result = AutomaticAccountCheckResult(
                     session_id=session_id,
                     selection=selection,
                     generation=generation,
                 )
             else:
-
                 async def _query_current():
+                    nonlocal claim_attempted, claimable_ids, timer_minutes
                     client = BilibiliClient(cookie)
                     try:
-                        progresses, room_info = await asyncio.gather(
-                            client.get_task_progress(
-                                list(selection.group.task_ids)
-                            ),
-                            client.get_live_room_info(room_id),
-                        )
-                        snapshot = TaskSnapshot(
-                            progresses=tuple(progresses)
-                        )
-                        if (
-                            not runtime_running
-                            and all_tasks_completed(
-                                snapshot, expected_task_ids=selection.group.task_ids
+                        if event_groups:
+                            progresses, timer_minutes = await read_event_rewards(
+                                client, event_groups, include_timer=True,
+                                confirmed_ids=session.confirmed_event_rewards(event_groups, checked_on),
                             )
-                        ):
+                            try:
+                                room_info = await client.get_live_room_info(room_id)
+                                live_status = room_info.live_status
+                            except Exception as exc:
+                                logging.getLogger(__name__).warning(
+                                    "账号 UID %s 读取直播间开播状态失败: %s",
+                                    session.uid or "未知",
+                                    redact_sensitive_text(str(exc)).strip()
+                                    or type(exc).__name__,
+                                )
+                                live_status = None
+                        else:
+                            progresses, room_info = await asyncio.gather(
+                                client.get_task_progress(list(selection.group.task_ids)),
+                                client.get_live_room_info(room_id),
+                            )
+                            live_status = room_info.live_status
+                        snapshot = TaskSnapshot(progresses=tuple(progresses))
+                        claim_event_rewards = bool(event_groups)
+                        claim_finished_runtime_rewards = (
+                            not claim_event_rewards
+                            and not runtime_running
+                            and selection.group is not None
+                            and all_watch_progress_finished(
+                                snapshot,
+                                expected_task_ids=selection.group.task_ids,
+                            )
+                        )
+                        if claim_event_rewards or claim_finished_runtime_rewards:
                             claim_ids = claimable_reward_task_ids(snapshot)
-                            if claim_ids:
-                                claim_results = (
-                                    await client.receive_all_mission_rewards(
-                                        claim_ids
+                            claimable_ids = list(claim_ids)
+
+                            def can_claim():
+                                return (
+                                    self._background_check_is_current(
+                                        session,
+                                        generation,
+                                        monitoring_generation,
+                                        # Event rewards are independent of the
+                                        # runtime's own task selection.  The
+                                        # account request coordinator still
+                                        # serializes both claim paths.
+                                        for_claim=not claim_event_rewards,
+                                    )
+                                    and (
+                                        not claim_event_rewards
+                                        or datetime.now(
+                                            ZoneInfo("Asia/Shanghai")
+                                        ).date() == checked_on
                                     )
                                 )
-                                for claim_id in claim_ids:
-                                    matching_results = [
-                                        result for result in claim_results
-                                        if getattr(result, "task_id", "") == claim_id
-                                    ]
-                                    if len(matching_results) != 1 or not bool(
-                                        getattr(matching_results[0], "success", False)
-                                    ):
-                                        continue
-                                    matching_units = []
-                                    for task in progresses:
-                                        if task.check_points:
-                                            matching_units.extend(
-                                                point for point in task.check_points
-                                                if point.sid == claim_id
-                                            )
-                                        elif task.task_id == claim_id:
-                                            matching_units.append(task)
-                                    if len(matching_units) == 1:
-                                        matching_units[0].status = 3
-                        return progresses, room_info.live_status
+
+                            if claim_ids and not can_claim():
+                                logging.getLogger(__name__).info(
+                                    "账号 UID %s 的后台检查已过期，跳过领奖",
+                                    session.uid or "未知",
+                                )
+                                claim_ids = []
+                            if claim_ids:
+                                claim_attempted = len(claim_ids)
+                                if event_groups:
+                                    claim_results = await client.receive_all_mission_rewards(claim_ids, can_claim=can_claim)
+                                else:
+                                    claim_results = await client.receive_all_mission_rewards(claim_ids)
+                                claimed_ids.extend(
+                                    confirm_claimed_rewards(snapshot, claim_ids, claim_results)
+                                )
+                        return progresses, live_status
                     finally:
                         await client.close()
 
-                session = self._account_sessions.get(session_id)
                 if session is None:
                     raise RuntimeError("账号工作区已关闭")
                 permit = session.request_coordinator.acquire(
@@ -2032,6 +2143,12 @@ class MinerGUI(QMainWindow):
                     raise RuntimeError("账号任务请求正在执行或冷却中")
                 query_error: BaseException | None = None
                 try:
+                    # Waiting for the account lock can outlast a stop, a
+                    # configuration change or a runtime restart.
+                    if not self._background_check_is_current(
+                        session, generation, monitoring_generation
+                    ):
+                        raise _StaleAutomaticCheck("后台检查已过期")
                     progresses, live_status = asyncio.run(_query_current())
                 except BaseException as exc:
                     query_error = exc
@@ -2041,8 +2158,7 @@ class MinerGUI(QMainWindow):
                         permit,
                         cooldown_seconds=(
                             30.0
-                            if query_error is not None
-                            and looks_rate_limited(query_error)
+                            if looks_rate_limited(query_error)
                             else 0.0
                         ),
                     )
@@ -2052,19 +2168,115 @@ class MinerGUI(QMainWindow):
                     generation=generation,
                     snapshot=TaskSnapshot(progresses=tuple(progresses)),
                     live_status=live_status,
+                    claim_attempted=claim_attempted,
+                    claimed_ids=tuple(claimed_ids),
+                    claimable_ids=tuple(claimable_ids),
                 )
+        except _StaleAutomaticCheck:
+            result = AutomaticAccountCheckResult(
+                session_id=session_id,
+                selection=ScheduledTaskSelection(None, "none", 15 * 60),
+                generation=generation,
+            )
         except Exception as exc:
             result = AutomaticAccountCheckResult(
                 session_id=session_id,
-                selection=ScheduledTaskSelection(
-                    None,
-                    "none",
-                    15 * 60,
-                ),
+                selection=selection if event_groups else no_selection,
                 generation=generation,
-                error=str(exc).strip() or type(exc).__name__,
+                error=redact_sensitive_text(str(exc)).strip() or type(exc).__name__,
+                claim_attempted=claim_attempted,
+                claimed_ids=tuple(claimed_ids),
+                claimable_ids=tuple(claimable_ids),
+            )
+        result = replace(
+            result, monitoring_generation=monitoring_generation, event_groups=event_groups,
+            checked_on=checked_on if event_groups else None, timer_minutes=timer_minutes,
+        )
+        if (
+            result.claimed_ids
+            and notify_urls
+            and self._ui_alive
+            and session is not None
+            and self._account_sessions.get(session_id) is session
+            and session.configuration_generation == generation
+        ):
+            # Claims really happened; only skip the notice when the account
+            # workspace itself was replaced or reconfigured meanwhile.
+            self._notify_background_claims(
+                result,
+                notify_urls=notify_urls,
+                account_label=account_label,
+                room_ids=room_ids or (room_id,),
             )
         self._post_ui_task(self._apply_automatic_account_check, result)
+
+    def _background_check_is_current(
+        self,
+        session: AccountWorkspace | None,
+        generation: int,
+        monitoring_generation: int,
+        *,
+        for_claim: bool = False,
+    ) -> bool:
+        """Whether a background check may still act for this account.
+
+        Called from the check thread.  Requires the same workspace object,
+        the same configuration generation and armed monitoring.  Ordinary
+        task claims also require that no watch runtime, which owns those task
+        claims, is alive.  Event reward claims can run beside it because both
+        paths share the account request coordinator.
+        """
+        if not self._ui_alive or session is None:
+            return False
+        if session.monitoring_generation != monitoring_generation:
+            return False
+        if self._account_sessions.get(session.session_id) is not session:
+            return False
+        if session.configuration_generation != generation:
+            return False
+        if session.session_id not in self._automatic_mining_session_ids:
+            return False
+        if for_claim and session.controller.is_running:
+            return False
+        return True
+
+    @staticmethod
+    def _notify_background_claims(
+        result: AutomaticAccountCheckResult,
+        *,
+        notify_urls: tuple[str, ...],
+        account_label: str,
+        room_ids: tuple[int, ...],
+    ) -> None:
+        """Follow-up notice for rewards claimed after watching ended.
+
+        The watch runtime already sent the completion notice (including a
+        failed first claim); this mirrors its "retry succeeded" message.
+        """
+        names = []
+        claimed = set(result.claimed_ids)
+        for row in task_progress_table_rows(result.snapshot.progresses, event_task_labels(result.event_groups)):
+            if row.progress_id in claimed:
+                names.append(
+                    f"{row.label}（{row.reward_text}）"
+                    if row.reward_text != "—"
+                    else row.label
+                )
+        body = "\n".join(
+            (
+                f"账号：{account_label}",
+                f"直播间：{'、'.join(str(room) for room in room_ids) or '未设置'}",
+                f"奖励节点：{'；'.join(names) or '、'.join(result.claimed_ids)}",
+                "状态：后台已领取上述奖励" if result.event_groups else "状态：观看已结束；后台检测重试领取成功\n进度：已完成",
+            )
+        )
+        try:
+            MultiPlatformNotifier(list(notify_urls)).notify(
+                title="Bilibili 掉宝奖励已领取",
+                body=body,
+            )
+        except Exception:
+            logging.getLogger(__name__).exception("后台领奖通知发送失败")
 
     def _apply_automatic_account_check(
         self,
@@ -2074,9 +2286,15 @@ class MinerGUI(QMainWindow):
         if session is None:
             return
         session.automatic_check_inflight = False
-        if result.generation != session.configuration_generation:
-            session.automation_state = AutomationState.ARMED
-            if session.session_id in self._automatic_mining_session_ids:
+        monitored = session.session_id in self._automatic_mining_session_ids
+        if result.generation != session.configuration_generation or (
+            result.monitoring_generation >= 0
+            and result.monitoring_generation != session.monitoring_generation
+        ):
+            session.automation_state = (
+                AutomationState.ARMED if monitored else AutomationState.OFF
+            )
+            if monitored:
                 session.next_automatic_check_at = 0.0
                 QTimer.singleShot(0, self._automatic_mining_tick)
             logging.getLogger(__name__).info(
@@ -2085,27 +2303,60 @@ class MinerGUI(QMainWindow):
                 result.generation,
                 session.configuration_generation,
             )
+            self._render_status_panel()
             return
         if session.automatic_check_pending:
             session.automatic_check_pending = False
             session.next_automatic_check_at = 0.0
             QTimer.singleShot(0, self._automatic_mining_tick)
             return
+        now_epoch = time()
+        session.last_automatic_check_at = now_epoch
         session.next_automatic_check_at = (
-            time() + result.selection.next_check_seconds
+            now_epoch + result.selection.next_check_seconds
         )
-        if session.session_id not in self._automatic_mining_session_ids:
+        if not monitored:
             session.automation_state = AutomationState.OFF
+            self._render_status_panel()
             return
+        try:
+            self._apply_monitored_check_result(session, result, now_epoch)
+        finally:
+            if session.session_id == self._active_session_id:
+                self._render_status_panel()
+            else:
+                self._update_account_selector_label(session)
+            self._update_global_run_controls()
+
+    def _apply_monitored_check_result(
+        self,
+        session: AccountWorkspace,
+        result: AutomaticAccountCheckResult,
+        now_epoch: float,
+    ) -> None:
+        logger = logging.getLogger(__name__)
+        is_active = session.session_id == self._active_session_id
         group = result.selection.group
+        if result.event_groups:
+            if result.checked_on != datetime.now(ZoneInfo("Asia/Shanghai")).date():
+                session.next_automatic_check_at = 0
+                QTimer.singleShot(0, self._automatic_mining_tick)
+                return
+            self._set_event_reward_groups(session, result.event_groups)
+            if not result.error:
+                self._apply_event_reward_check(session, result, now_epoch)
+                return
         known_task_expired = (
             session.task_ends_at is not None
             and datetime.now(ZoneInfo("Asia/Shanghai")) >= session.task_ends_at
         )
-        if result.selection.phase == "expired" or (
-            result.error and known_task_expired
+        if not result.event_groups and (
+            result.selection.phase == "expired" or (known_task_expired and (result.error or (session.event_groups and group is None)))
         ):
+            session.automatic_check_failures = 0
+            session.background_claim_failures = 0
             session.task_phase = TaskPhase.EXPIRED
+            session.event_groups = ()
             if (
                 session.controller.is_running
                 and session.run_owner == RunOwner.AUTO
@@ -2115,53 +2366,77 @@ class MinerGUI(QMainWindow):
             session.task_started_at = None
             session.task_ends_at = None
             session.latest_task_snapshot = TaskSnapshot()
+            self._clear_stale_discovery_note(session)
             if session.controller.is_running:
                 session.controller.update_task_ids([])
-            if session.session_id == self._active_session_id:
+            if is_active:
                 self.task_ids_edit.clear()
                 self._render_task_snapshot(session.latest_task_snapshot)
-            session.discovery_status_text = (
-                "持续任务检测：旧任务已结束，已清除旧进度；"
-                "15 分钟后重新识别当天任务"
+            session.automation_status_text = (
+                "旧任务已结束，已清除旧进度；"
+                "到下次检查时间重新识别新任务"
             )
-            if session.session_id == self._active_session_id:
-                self._set_discovery_status(
-                    session.discovery_status_text,
-                    False,
-                )
-            self._update_global_run_controls()
-            session.automation_state = AutomationState.ARMED
+            session.automation_state = AutomationState.WAITING_TASK
             return
         if result.error:
-            session.automation_state = AutomationState.COOLDOWN
-            session.discovery_status_text = (
-                f"后台自动检查未完成：{result.error}"
-            )
-            if session.session_id == self._active_session_id:
-                self._set_discovery_status(
-                    session.discovery_status_text,
-                    False,
+            session.automatic_check_failures += 1
+            delay = AUTOMATIC_CHECK_RETRY_SECONDS[
+                min(
+                    session.automatic_check_failures - 1,
+                    len(AUTOMATIC_CHECK_RETRY_SECONDS) - 1,
                 )
-            logging.getLogger(__name__).warning(
-                "账号 UID %s 后台自动检查未完成: %s",
+            ]
+            session.next_automatic_check_at = now_epoch + min(
+                delay, result.selection.next_check_seconds
+            )
+            session.automation_state = AutomationState.COOLDOWN
+            session.automation_status_text = (
+                f"后台检查未完成：{result.error}；"
+                "到下次检查时间自动重试"
+            )
+            if result.event_groups and is_active and not session.latest_task_snapshot.progresses:
+                self._show_task_message(f"奖励进度暂时无法读取：{result.error}")
+            logger.warning(
+                "账号 UID %s 后台自动检查未完成（第 %s 次）: %s",
                 session.uid or "未知",
+                session.automatic_check_failures,
                 result.error,
             )
             return
+        session.automatic_check_failures = 0
         if group is None:
+            session.task_phase = TaskPhase.UNKNOWN
+            session.automation_state = AutomationState.WAITING_TASK
+            self._clear_stale_discovery_note(session)
+            session.automation_status_text = (
+                "暂未发现可参加的任务；"
+                "到下次检查时间再看"
+            )
             return
 
+        if session.event_groups:
+            session.event_groups = ()
+            session.bump_configuration_generation()
+            self._clear_stale_task_view(session)
+        task_ids_changed = parse_task_ids(session.task_ids_text) != list(
+            group.task_ids
+        )
+        if task_ids_changed:
+            session.background_claim_failures = 0
         session.task_ids_text = ",".join(group.task_ids)
         session.task_started_at = group.start_at
         session.task_ends_at = group.end_at
         if session.controller.is_running:
             session.controller.update_task_ids(list(group.task_ids))
-        if session.session_id == self._active_session_id:
+        if is_active:
             self.task_ids_edit.setText(session.task_ids_text)
 
         if result.selection.phase == "future":
             session.task_phase = TaskPhase.FUTURE
             session.automation_state = AutomationState.WAITING_TASK
+            if session.latest_task_snapshot.progresses or session.latest_task_snapshot.error or session.task_progress_result:
+                # A future period has no current progress, even if it reuses an ID.
+                self._clear_stale_task_view(session)
             if (
                 session.controller.is_running
                 and session.run_owner == RunOwner.AUTO
@@ -2172,50 +2447,22 @@ class MinerGUI(QMainWindow):
                 if group.start_at is not None
                 else "稍后"
             )
-            session.discovery_status_text = (
-                f"持续任务检测：已识别 {group.label}，预计 {start_text} 开始；"
+            session.automation_status_text = (
+                f"已识别 {group.label}，预计 {start_text} 开始；"
                 "到时自动检查开播"
             )
-            if session.session_id == self._active_session_id:
-                self._set_discovery_status(
-                    session.discovery_status_text,
-                    False,
-                )
             return
 
         session.latest_task_snapshot = result.snapshot
         session.task_phase = TaskPhase.ACTIVE
         if session.cookie:
             session.login_state = LoginState.VALID
-        if session.session_id == self._active_session_id:
+        if is_active:
             self._render_task_snapshot(result.snapshot)
-        if all_tasks_completed(result.snapshot, expected_task_ids=group.task_ids):
-            session.task_phase = TaskPhase.COMPLETED
-            claim_ids = claimable_reward_task_ids(result.snapshot)
-            session.automation_state = (
-                AutomationState.CLAIMING
-                if session.controller.is_running
-                else AutomationState.ARMED
-            )
-            if all_task_rewards_claimed(result.snapshot):
-                session.discovery_status_text = (
-                    "平台已确认当天奖励全部领取，正在结束观看线程；"
-                    "后台任务检测继续运行"
-                    if session.controller.is_running
-                    else "当天任务奖励已全部领取，后台任务检测继续运行"
-                )
-            elif claim_ids and session.controller.is_running:
-                session.discovery_status_text = (
-                    "当天任务已全部完成，正在自动领取并确认最后奖励；"
-                    "确认全部领取后关闭观看线程，后台检测继续运行"
-                )
-            else:
-                session.discovery_status_text = (
-                    "当天任务已完成，等待平台确认领奖状态；"
-                    "确认全部领取后关闭观看线程，后台检测继续运行"
-                    if session.controller.is_running
-                    else "当天任务已完成，后台检测继续运行"
-                )
+        if all_watch_progress_finished(
+            result.snapshot, expected_task_ids=group.task_ids
+        ):
+            self._apply_watch_finished_check(session, group, result, now_epoch)
         elif result.live_status == 1:
             if not session.controller.is_running:
                 self._start_account_session(
@@ -2231,21 +2478,262 @@ class MinerGUI(QMainWindow):
                 if session.run_owner == RunOwner.AUTO
                 else AutomationState.ARMED
             )
-            session.discovery_status_text = (
-                f"持续任务检测：{group.label} 已开始且直播已开播，正在挂机"
+            session.automation_status_text = (
+                f"{group.label} 进行中且直播已开播，正在观看"
+                if session.controller.is_running
+                else f"{group.label} 进行中，但观看没有启动；"
+                "到下次检查时间再试"
             )
         else:
             session.automation_state = AutomationState.WAITING_LIVE
-            session.discovery_status_text = (
-                f"持续任务检测：{group.label} 尚未开播；"
-                "15 分钟后自动复查"
+            session.automation_status_text = (
+                f"{group.label} 进行中，直播尚未开播；"
+                "下次检查时若已开播会自动开始观看"
             )
+
+    def _set_event_reward_groups(
+        self, session: AccountWorkspace, groups: tuple[DiscoveredTaskGroup, ...],
+    ) -> bool:
+        if session.event_groups == groups:
+            return False
+        session.event_groups = groups
+        session.background_claim_failures = 0
+        session.task_started_at = None
+        session.task_ends_at = None
+        session.bump_configuration_generation()
+        if session.controller.is_running:
+            session.controller.update_task_ids(
+                list(event_reward_task_ids(groups))
+            )
+            session.controller.request_task_refresh()
+        if not session.controller.is_running:
+            session.task_ids_text = ""
+            if session.session_id == self._active_session_id:
+                self.task_ids_edit.clear()
+        self._clear_stale_task_view(session)
+        return True
+
+    def _show_event_reward_groups(self, room_id: int, groups: tuple[DiscoveredTaskGroup, ...]) -> None:
+        for session in self._scope_sessions():
+            try:
+                rooms = parse_room_ids(session.rooms_text)
+            except ValueError:
+                continue
+            if rooms[:1] == [room_id]:
+                self._set_event_reward_groups(session, groups)
+                if session.session_id == self._active_session_id:
+                    self._set_discovery_status(f"正在查询 {'、'.join(group.label for group in groups)} 的奖励", False)
+                session.task_controller.refresh(manual=False)
+
+    def _apply_event_reward_check(
+        self, session: AccountWorkspace, result: AutomaticAccountCheckResult, now_epoch: float,
+    ) -> None:
+        session.automatic_check_failures = 0
+        session.task_phase = {"expired": TaskPhase.EXPIRED, "future": TaskPhase.FUTURE}.get(
+            result.selection.phase, TaskPhase.ACTIVE,
+        )
+        groups_changed = self._set_event_reward_groups(
+            session, result.event_groups
+        )
+        timer_advanced = session.observe_event_timer(
+            result.checked_on, result.timer_minutes
+        )
+        session.event_claimed_ids |= frozenset(result.claimed_ids)
+        session.event_retry_ids = frozenset(claimable_reward_task_ids(result.snapshot)) if result.claim_attempted else frozenset()
+        session.task_progress_result = ""
+        self._apply_session_task_snapshot(session.session_id, result.snapshot)
+
+        claimable_ids = tuple(dict.fromkeys(result.claimable_ids))
+        all_claimed = all_task_rewards_claimed(
+            result.snapshot,
+            expected_task_ids=event_task_labels(result.event_groups),
+        )
+        activity_reasons = []
+        if timer_advanced:
+            activity_reasons.append("观赛计时增加")
+        if claimable_ids:
+            activity_reasons.append("出现新的可领取奖励")
+        if groups_changed:
+            activity_reasons.append("发现新的赛日奖励")
+
+        started = False
+        boosted = False
+        can_start = result.live_status != 0
+        if activity_reasons and can_start and not all_claimed:
+            if session.controller.is_running:
+                boosted = session.controller.boost_automatic_concurrency(
+                    "，".join(activity_reasons)
+                )
+                session.controller.request_task_refresh()
+            else:
+                started = self._start_account_session(
+                    session,
+                    interactive=False,
+                    automatic=True,
+                )
+
+        messages = []
+        if result.selection.group and result.selection.phase in {"current", "calendar"}:
+            messages.append(f"当前赛日 {result.selection.group.label}")
+        if result.timer_minutes is not None:
+            messages.append(f"每日观赛计时 {result.timer_minutes:g} 分钟")
+        if timer_advanced:
+            messages.append("检测到计时增加")
+        if claimable_ids:
+            messages.append(
+                f"检测到 {len(claimable_ids)} 档新奖励"
+            )
+        if result.claimed_ids:
+            messages.append(f"本次已领取 {len(result.claimed_ids)} 档奖励")
+        if started:
+            messages.append("已启动原版挂机并提高心跳")
+        elif boosted:
+            messages.append("已恢复高心跳")
+        elif activity_reasons and all_claimed:
+            messages.append("奖励已全部领取，无需额外启动挂机")
+        elif session.controller.is_running:
+            messages.append("原版挂机运行中")
+        elif result.live_status == 0:
+            messages.append("直播尚未开播，等待计时增加或新奖励")
+        elif session.controller.stop_signal_set:
+            messages.append("原版挂机正在停止")
+        else:
+            messages.append("计时未变化，保持监测，最低保留 1 路心跳")
+
+        if result.claim_attempted > len(result.claimed_ids):
+            session.background_claim_failures += 1
+            delay = BACKGROUND_CLAIM_RETRY_SECONDS[
+                min(session.background_claim_failures - 1, len(BACKGROUND_CLAIM_RETRY_SECONDS) - 1)
+            ]
+            messages.append("还有可领奖励，等待重试")
+        else:
+            session.background_claim_failures = 0
+            if all_claimed:
+                messages.append("各赛日奖励均已领取")
+                delay = (
+                    min(60, result.selection.next_check_seconds)
+                    if result.selection.phase in {"current", "calendar"}
+                    else result.selection.next_check_seconds
+                )
+            else:
+                messages.append("正在跟踪各赛日的可领奖励")
+                delay = min(60, result.selection.next_check_seconds)
+                if timer_advanced or claimable_ids:
+                    delay = min(
+                        session.task_query_interval_seconds,
+                        result.selection.next_check_seconds,
+                    )
+                elif result.selection.phase in {"expired", "future"}:
+                    delay = result.selection.next_check_seconds
+        session.automation_state = (
+            AutomationState.AUTO_RUNNING
+            if session.controller.is_running
+            else AutomationState.WAITING_LIVE
+            if result.live_status == 0
+            else AutomationState.ARMED
+        )
+        session.next_automatic_check_at = now_epoch + min(delay, result.selection.next_check_seconds)
+        session.automation_status_text = "。".join(messages)
+
+    def _clear_stale_discovery_note(self, session: AccountWorkspace) -> None:
+        if session.discovery_status_text.startswith("正在"):
+            return
+        session.discovery_status_text = ""
+        session.discovery_status_error = False
         if session.session_id == self._active_session_id:
-            self._set_discovery_status(
-                session.discovery_status_text,
-                False,
+            self.discovery_status_label.setText("")
+
+    def _clear_stale_task_view(self, session: AccountWorkspace) -> None:
+        session.latest_task_snapshot = TaskSnapshot()
+        session.task_progress_result = ""
+        self._clear_stale_discovery_note(session)
+        if session.session_id == self._active_session_id:
+            self._render_task_snapshot(session.latest_task_snapshot)
+
+    def _apply_watch_finished_check(
+        self,
+        session: AccountWorkspace,
+        group,
+        result: AutomaticAccountCheckResult,
+        now_epoch: float,
+    ) -> None:
+        """Background fallback once every reward node's watch progress is full.
+
+        Stops watch connections even if the runtime's own completion callback
+        was lost or deferred, and keeps retrying unclaimed rewards on a
+        backoff while monitoring for the next task.
+        """
+        logger = logging.getLogger(__name__)
+        session.task_phase = TaskPhase.COMPLETED
+        session.automation_state = AutomationState.ARMED
+        completion_key = self._completion_run_key(group.task_ids)
+        continuing = bool(
+            session.controller.is_running
+            and session.completion_auto_stop_bypass
+            and completion_key is not None
+            and session.completion_auto_stop_key == completion_key
+        )
+        if completion_key is not None:
+            session.completion_auto_stop_key = completion_key
+        unclaimed_finished = sum(not unit.is_claimed for unit in result.snapshot.reward_units())
+        settled = all_task_rewards_claimed(
+            result.snapshot, expected_task_ids=group.task_ids
+        )
+        if continuing:
+            session.automation_status_text = (
+                "这组任务今天已完成观看；按你的确认继续观看，不会自动结束"
             )
-        self._update_global_run_controls()
+            return
+        if session.controller.is_running:
+            if not session.controller.stop_signal_set:
+                logger.info(
+                    "账号 UID %s 后台检查确认观看进度已满，正在关闭观看连接",
+                    session.uid or "未知",
+                )
+                self._stop_account_session(session)
+            if not settled:
+                # The runtime owned the claims until now; retry soon.
+                session.next_automatic_check_at = min(
+                    session.next_automatic_check_at,
+                    now_epoch + BACKGROUND_CLAIM_RETRY_SECONDS[0],
+                )
+        elif result.claim_attempted:
+            if len(result.claimed_ids) < result.claim_attempted:
+                session.background_claim_failures += 1
+                delay = BACKGROUND_CLAIM_RETRY_SECONDS[
+                    min(
+                        session.background_claim_failures - 1,
+                        len(BACKGROUND_CLAIM_RETRY_SECONDS) - 1,
+                    )
+                ]
+                session.next_automatic_check_at = min(
+                    session.next_automatic_check_at, now_epoch + delay
+                )
+                logger.warning(
+                    "账号 UID %s 后台领奖仍有 %s 个未成功，%s 秒后重试",
+                    session.uid or "未知",
+                    result.claim_attempted - len(result.claimed_ids),
+                    delay,
+                )
+            else:
+                session.background_claim_failures = 0
+            if result.claimed_ids:
+                logger.info(
+                    "账号 UID %s 后台检测已领取 %s 个奖励节点",
+                    session.uid or "未知",
+                    len(result.claimed_ids),
+                )
+        if settled:
+            session.background_claim_failures = 0
+            session.automation_status_text = (
+                "今日奖励已全部领取，观看连接已关闭；后台继续监测新任务"
+            )
+        else:
+            session.automation_status_text = (
+                f"观看进度已满，{max(1, unclaimed_finished)} 个奖励待领取；"
+                "后台会自动重试领取，"
+                "同时继续监测新任务"
+            )
 
     def _update_global_run_controls(self) -> None:
         if not hasattr(self, "apply_all_switch"):
@@ -2263,39 +2751,74 @@ class MinerGUI(QMainWindow):
             in {ApplicationState.DISCOVERING, ApplicationState.STOPPING}
             for session in sessions
         )
-        self.start_btn.setText("停止" if any_running else "开始")
-        self._set_action_button_color(
-            self.start_btn,
-            "red" if any_running else "green",
-        )
-        self.start_btn.setEnabled(
-            not action_blocked and (any_running or any_startable)
-        )
-        self.boost_concurrency_btn.setEnabled(
-            not action_blocked and bool(self._boostable_scope_sessions())
-        )
         auto_enabled = any(
             session.session_id in self._automatic_mining_session_ids
             for session in sessions
         )
+        if any_running:
+            text, color = "停止", "red"
+        elif auto_enabled:
+            text, color = "停止监测", "red"
+        else:
+            text, color = "开始", "green"
+        self.start_btn.setText(text)
+        self._set_action_button_color(self.start_btn, color)
+        self.start_btn.setEnabled(
+            not action_blocked and (any_running or auto_enabled or any_startable)
+        )
+        self.boost_concurrency_btn.setEnabled(
+            not action_blocked and bool(self._boostable_scope_sessions())
+        )
+        self.boost_concurrency_btn.setVisible(True)
         scope_text = (
             "所有账号" if self.apply_all_switch.isChecked() else "当前账号"
         )
-        self.auto_mining_description.setText(
-            (
-                f"作用范围：{scope_text}。后台任务检测已开启并会保持到程序退出；"
-                "全部领奖后自动关闭观看线程，发现新任务后再启动。"
-                if auto_enabled
-                else
-                f"作用范围：{scope_text}。点击开始会同时启动观看线程和后台任务检测；"
-                "后台检测会保持到程序退出。"
+        if self._active_session.event_groups:
+            self.auto_mining_description.setText(
+                f"监测范围为{scope_text}。原版挂机覆盖全部赛日；"
+                "计时增加或出现新奖励时提高心跳，空闲后保留每房间 1 路心跳，"
+                "可领取奖励会在挂机期间自动领取并按领取状态排序。"
             )
-        )
+        else:
+            self.auto_mining_description.setText(
+                (
+                    f"作用于{scope_text}：后台检测保持开启，直到点击停止或退出程序；"
+                    "观看进度满后自动结束观看并领取奖励，发现新任务且开播后自动再开始。"
+                    if auto_enabled or any_running
+                    else
+                    f"作用于{scope_text}：开始后会识别任务、开播时观看，进度满后自动结束观看"
+                    "并领取奖励，然后在后台等待新任务。"
+                )
+            )
+        self._update_tray_tooltip()
 
     @staticmethod
     def _set_action_button_color(button, color: str) -> None:
-        button.setStyleSheet(
-            BUTTON_STYLES[color] + DISABLED_BUTTON_STYLE
+        style = BUTTON_STYLES[color] + DISABLED_BUTTON_STYLE
+        if button.styleSheet() != style:
+            button.setStyleSheet(style)
+
+    def _update_tray_tooltip(self) -> None:
+        if self._tray_icon is None:
+            return
+        watching = sum(
+            1
+            for session in self._account_sessions.values()
+            if session.controller.is_running
+        )
+        monitoring = sum(
+            1
+            for session in self._account_sessions.values()
+            if session.session_id in self._automatic_mining_session_ids
+            and not session.controller.is_running
+        )
+        parts = []
+        if watching:
+            parts.append(f"{watching} 个账号观看中")
+        if monitoring:
+            parts.append(f"{monitoring} 个账号后台检测中")
+        self._tray_icon.setToolTip(
+            "Bilibili 直播掉宝助手 · " + ("，".join(parts) if parts else "未运行")
         )
 
     def _on_apply_all_scope_changed(self, _checked: bool) -> None:
@@ -2326,13 +2849,14 @@ class MinerGUI(QMainWindow):
         still_stopping = False
         for session in tuple(self._account_sessions.values()):
             controller = session.controller
-            if not (controller.stop_signal_set or controller.stopping_in_progress):
+            if not controller.stopping_in_progress and session.application_state != ApplicationState.STOPPING:
                 continue
             result = controller.poll_shutdown(logger=logger)
             if result == "running":
                 still_stopping = True
                 continue
             session.application_state = ApplicationState.IDLE
+            session.runtime_generation += 1
             session.runtime_health = RuntimeHealth()
             session.run_owner = RunOwner.NONE
             session.runtime_concurrency_override = None
@@ -2366,17 +2890,6 @@ class MinerGUI(QMainWindow):
         if needs_poll:
             self._stop_poll_timer.start()
 
-    # ---------- progress bar (Qt-native indeterminate) ----------
-
-    def _start_progress_animation(self) -> None:
-        self.progress_bar.setRange(0, 0)
-        self.progress_bar.setVisible(True)
-
-    def _stop_progress_animation(self) -> None:
-        self.progress_bar.setRange(0, 1)
-        self.progress_bar.setValue(0)
-        self.progress_bar.setVisible(False)
-
     # ---------- log / layout toggle ----------
 
     def open_settings_log(self) -> None:
@@ -2399,14 +2912,18 @@ class MinerGUI(QMainWindow):
         self.notify_reveal_btn.setText("隐藏" if visible else "显示")
 
     def clear_logs(self) -> None:
+        self._log_handler.drain()
         self.log_text.clear()
 
     # ---------- task progress ----------
 
     def _build_task_progress_text(self) -> str:
-        return self._task_progress_result or "点击“手动刷新”查看任务进度"
+        return self._active_session.task_progress_result or "点击“手动刷新”查看任务进度"
 
     def _show_task_message(self, text: str) -> None:
+        self._has_claimable_rows = False
+        self._rendered_task_rows.clear()
+        self.task_table.clearSpans()
         self.task_table.setRowCount(1)
         item = QTableWidgetItem(text or "暂无任务数据")
         item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
@@ -2418,14 +2935,45 @@ class MinerGUI(QMainWindow):
         self,
         session_id: str,
         snapshot: TaskSnapshot,
+        runtime_generation: int | None = None,
+        *,
+        from_refresh: bool = False,
     ) -> None:
         session = self._account_sessions.get(session_id)
         if session is None:
             return
+        if runtime_generation is not None:
+            if session.runtime_generation != runtime_generation:
+                return
+            returned_ids = {task.task_id for task in snapshot.progresses}
+            if session.event_groups:
+                if not returned_ids.issubset(
+                    set(event_reward_task_ids(session.event_groups))
+                ):
+                    return
+            elif snapshot.progresses and returned_ids != set(
+                parse_task_ids(session.task_ids_text)
+            ):
+                return
+        if session.event_groups:
+            session.observe_event_timer(datetime.now(ZoneInfo("Asia/Shanghai")).date(), None)
+            claimed = set(session.event_claimed_ids)
+            for node in reward_nodes(snapshot.progresses):
+                if not node.claim_task_id:
+                    continue
+                if node.progress.is_claimed:
+                    claimed.add(node.claim_task_id)
+                elif node.claim_task_id in claimed:
+                    node.progress.status = 3
+            session.event_claimed_ids = frozenset(claimed)
+            if (from_refresh and session_id in self._automatic_mining_session_ids
+                    and not session.automatic_check_inflight and not session.controller.is_running
+                    and set(claimable_reward_task_ids(snapshot)).difference(session.event_retry_ids)):
+                session.next_automatic_check_at = 0.0
+                QTimer.singleShot(0, self._automatic_mining_tick)
         session.latest_task_snapshot = snapshot
         session.task_progress_pending = False
         if session_id == self._active_session_id:
-            self._task_progress_pending = False
             self._render_task_snapshot(snapshot)
 
     def _stop_runtime_after_rewards_claimed(
@@ -2434,6 +2982,26 @@ class MinerGUI(QMainWindow):
         settled_task_ids: tuple[str, ...],
         expected_runtime_generation: int | None = None,
     ) -> None:
+        self._stop_runtime_after_watch_completed(
+            session_id,
+            settled_task_ids,
+            True,
+            expected_runtime_generation,
+        )
+
+    def _stop_runtime_after_watch_completed(
+        self,
+        session_id: str,
+        settled_task_ids: tuple[str, ...],
+        rewards_settled: bool,
+        expected_runtime_generation: int | None = None,
+    ) -> None:
+        """Close watch connections once watching can add no more progress.
+
+        Called from the runtime's task monitor after its claim attempt and
+        completion notification.  Unclaimed rewards are retried by
+        background monitoring, so they no longer keep connections open.
+        """
         session = self._account_sessions.get(session_id)
         if (
             session is None
@@ -2445,94 +3013,125 @@ class MinerGUI(QMainWindow):
             )
         ):
             return
-        current_task_ids = tuple(parse_task_ids(session.task_ids_text))
+        logger = logging.getLogger(__name__)
+        current_task_ids = (
+            event_reward_task_ids(session.event_groups)
+            if session.event_groups
+            else tuple(parse_task_ids(session.task_ids_text))
+        )
         if set(current_task_ids) != set(settled_task_ids):
-            logging.getLogger(__name__).info(
+            logger.info(
                 "账号 UID %s 的旧任务完成信号已忽略: %s -> %s",
                 session.uid or "未知",
                 settled_task_ids,
                 current_task_ids,
             )
             return
-        if session.completion_auto_stop_bypass:
-            session.discovery_status_text = (
-                "当天奖励显示已全部领取；本次属于手动继续挂机，"
-                "不会自动暂停，请手动停止"
+        completion_key = self._completion_run_key(current_task_ids)
+        if completion_key is None:
+            return
+        session.task_phase = TaskPhase.COMPLETED
+        if (
+            session.completion_auto_stop_bypass
+            and session.completion_auto_stop_key == completion_key
+        ):
+            session.automation_status_text = (
+                "这组任务的观看进度已满"
+                + ("，奖励已全部领取" if rewards_settled else "")
+                + "；本次是你确认的继续观看，不会自动结束，请手动停止"
             )
             if session_id == self._active_session_id:
-                self._set_discovery_status(
-                    session.discovery_status_text,
-                    False,
-                )
+                self._render_status_panel()
             return
-        completion_key = self._completion_run_key(
-            current_task_ids
-        )
-        if completion_key is None:
+        monitored = session_id in self._automatic_mining_session_ids
+        if not rewards_settled and not monitored:
+            # Without background monitoring the runtime's monitor is the only
+            # path that retries claims, so keep it until rewards settle.
+            session.automation_status_text = (
+                "观看进度已满，但仍有奖励未领取；后台检测未开启，"
+                "观看连接会保持到奖励领取成功"
+            )
+            if session_id == self._active_session_id:
+                self._render_status_panel()
             return
         session.completion_auto_stop_key = completion_key
         session.automation_state = AutomationState.ARMED
-        session.discovery_status_text = (
-            "当天任务奖励已全部领取，观看线程已自动关闭；"
-            "后台任务检测继续运行，发现新任务后会自动启动"
-        )
-        logging.getLogger(__name__).info(
-            "账号 UID %s 当天奖励已全部领取，正在关闭观看线程并保留后台检测",
-            session.uid or "未知",
-        )
-        if session_id == self._active_session_id:
-            self._set_discovery_status(
-                session.discovery_status_text,
-                False,
+        if rewards_settled:
+            session.background_claim_failures = 0
+            session.automation_status_text = (
+                "今日奖励已全部领取，观看连接已自动关闭；"
+                "后台继续监测，发现新任务且开播后自动开始观看"
             )
+        else:
+            # Hand claim retries to background monitoring right away.
+            retry_at = time() + BACKGROUND_CLAIM_RETRY_SECONDS[0]
+            if (
+                not session.automatic_check_inflight
+                and session.next_automatic_check_at > retry_at
+            ):
+                session.next_automatic_check_at = retry_at
+            session.automation_status_text = (
+                "观看进度已满，观看连接已自动关闭；尚有奖励未领取，"
+                "后台检测会自动重试领取，"
+                "同时继续监测新任务"
+            )
+        logger.info(
+            "账号 UID %s 观看进度已满（奖励%s），正在关闭观看连接并保留后台检测",
+            session.uid or "未知",
+            "已全部领取" if rewards_settled else "尚未全部领取",
+        )
         self._stop_account_session(session)
-
+        if session_id == self._active_session_id:
+            self._render_status_panel()
 
     def _apply_task_snapshot(self, snapshot: TaskSnapshot) -> None:
-        self._active_session.latest_task_snapshot = snapshot
-        self._render_task_snapshot(snapshot)
+        self._apply_session_task_snapshot(self._active_session_id, snapshot)
 
     def _render_task_snapshot(self, snapshot: TaskSnapshot) -> None:
-        self._latest_task_snapshot = snapshot
-        self.task_table.clearSpans()
+        self._active_session.latest_task_snapshot = snapshot
         if snapshot.error:
             self._show_task_message(f"任务刷新失败：{snapshot.error}")
             self.discovery_status_label.setText("任务数据可能已失效，可重新识别当前任务")
             if (
                 self._application_state == ApplicationState.RUNNING
-                and not self._rediscovery_attempted_for_run
+                and not self._active_session.event_groups
+                and not self._active_session.rediscovery_attempted_for_run
                 and not self._account_switching
             ):
-                self._rediscovery_attempted_for_run = True
                 self._active_session.rediscovery_attempted_for_run = True
                 self.browser_actions.rediscover_task_ids()
             return
         if not snapshot.progresses:
-            self._show_task_message("未发现任务进度，请先识别当前任务")
+            message = "未发现任务进度，请先识别当前任务"
+            if self._active_session.event_groups:
+                message = "平台暂未返回各赛日的奖励进度"
+            self._show_task_message(message)
             return
 
-        progress_rows = task_progress_table_rows(list(snapshot.progresses))
+        day_labels = event_task_labels(self._active_session.event_groups)
+        progress_rows = task_progress_table_rows(snapshot.progresses, day_labels)
         checkpoint_count = sum(
-            len(task.check_points or [])
-            for task in snapshot.progresses
+            len(task.check_points or []) for task in snapshot.progresses
         )
+        period = "各赛日奖励" if day_labels else "当天任务"
         if checkpoint_count:
             self.discovery_status_label.setText(
                 (
-                    f"已加载当天任务：{len(snapshot.progresses)} 个任务系列，"
+                    f"已加载{period}：{len(snapshot.progresses)} 个任务系列，"
                     f"{checkpoint_count} 个奖励节点"
                 )
             )
         else:
             self.discovery_status_label.setText(
-                f"已加载当天任务：{len(snapshot.progresses)} 个任务"
+                f"已加载{period}：{len(snapshot.progresses)} 个任务"
             )
         self._set_discovery_status_style(False)
+        self.task_table.clearSpans()
         self.task_table.setRowCount(len(progress_rows))
         for row, progress in enumerate(progress_rows):
-            limit = float(progress.limit_value or 0)
-            cur = float(progress.cur_value or 0)
-            percent = int(max(0, min(100, cur / limit * 100))) if limit > 0 else 0
+            if row < len(self._rendered_task_rows) and self._rendered_task_rows[row] == progress:
+                continue
+            percent = progress_percent(progress.cur_value, progress.limit_value)
             if progress.is_claimed:
                 status = "已领取"
                 claim_state = "已领取"
@@ -2557,10 +3156,13 @@ class MinerGUI(QMainWindow):
                 if column > 0:
                     item.setTextAlignment(Qt.AlignCenter)
                 self.task_table.setItem(row, column, item)
+        self._rendered_task_rows = progress_rows
+        self._has_claimable_rows = any(row.is_claimable for row in progress_rows)
+        self._update_claim_button()
+
+    def _update_claim_button(self) -> None:
         self.claim_rewards_btn.setEnabled(
-            any(progress.is_claimable for progress in progress_rows)
-            and self._application_state
-            in {
+            self._has_claimable_rows and self._application_state in {
                 ApplicationState.IDLE,
                 ApplicationState.RUNNING,
                 ApplicationState.ERROR,
@@ -2571,24 +3173,33 @@ class MinerGUI(QMainWindow):
         self,
         session_id: str,
         health: RuntimeHealth,
+        runtime_generation: int | None = None,
     ) -> None:
         session = self._account_sessions.get(session_id)
         if session is None:
             return
+        if runtime_generation is not None and (
+            session.runtime_generation != runtime_generation
+            or (session.controller.stop_signal_set and health.state in {
+                ApplicationState.STARTING, ApplicationState.RUNNING
+            })
+        ):
+            return
+        state_changed = health.state != session.application_state
         session.runtime_health = health
         session.application_state = health.state
         if session_id == self._active_session_id:
             self._render_runtime_health(health)
-        else:
+        elif state_changed:
             self._update_account_selector_label(session)
-        self._update_global_run_controls()
-
-    def _apply_runtime_health(self, health: RuntimeHealth) -> None:
-        self._active_session.runtime_health = health
-        self._render_runtime_health(health)
+            self._update_global_run_controls()
 
     def _render_runtime_health(self, health: RuntimeHealth) -> None:
-        self._set_application_state(health.state)
+        session = self._account_sessions.get(self._active_session_id)
+        if session is not None:
+            session.runtime_health = health
+        if self._account_switching or health.state != self._application_state:
+            self._set_application_state(health.state)
         owner = self._active_session.run_owner
         owner_label = {
             RunOwner.NONE: "未启动",
@@ -2602,11 +3213,7 @@ class MinerGUI(QMainWindow):
         mode = health.concurrency_mode or self._active_session.concurrency_mode
         phase = health.concurrency_phase
         if mode == "automatic":
-            phase_label = (
-                "自动稳定"
-                if phase == "steady"
-                else "自动追赶"
-            )
+            phase_label = "自动稳定" if phase == "steady" else "自动追赶"
         else:
             phase_label = "固定并发"
         detail = (
@@ -2618,6 +3225,17 @@ class MinerGUI(QMainWindow):
         if health.last_error:
             detail += f" · 最近错误：{health.last_error}"
         self.runtime_detail_label.setText(detail)
+
+    def _render_status_panel(self) -> None:
+        """Refresh the original status controls after automation changes."""
+        if not self._ui_alive:
+            return
+        session = self._account_sessions.get(self._active_session_id)
+        if session is None:
+            return
+        self._set_application_state(session.application_state)
+        if session.automation_status_text:
+            self._set_discovery_status(session.automation_status_text, False)
 
     def _set_application_state(self, state: ApplicationState) -> None:
         self._application_state = state
@@ -2678,20 +3296,7 @@ class MinerGUI(QMainWindow):
         self.cookie_profile_combo.setEnabled(not discovering)
         self.save_cookie_profile_btn.setEnabled(not busy)
         self.delete_cookie_profile_btn.setEnabled(not busy)
-        self.claim_rewards_btn.setEnabled(
-            state
-            in {
-                ApplicationState.IDLE,
-                ApplicationState.RUNNING,
-                ApplicationState.ERROR,
-            }
-            and any(
-                row.is_claimable
-                for row in task_progress_table_rows(
-                    list(self._latest_task_snapshot.progresses)
-                )
-            )
-        )
+        self._update_claim_button()
         if session is not None:
             self._update_account_selector_label(session)
         self._update_global_run_controls()
@@ -2709,9 +3314,6 @@ class MinerGUI(QMainWindow):
             self._application_state == ApplicationState.DISCOVERING
             and not self.worker_controller.is_running
         ):
-            if error:
-                self._pending_start_after_discovery = False
-                self._active_session.pending_start_after_discovery = False
             self._set_application_state(
                 ApplicationState.ERROR if error else ApplicationState.IDLE
             )
@@ -2734,10 +3336,6 @@ class MinerGUI(QMainWindow):
             return
         session.task_progress_result = text
         session.task_progress_pending = True
-        if session_id != self._active_session_id:
-            return
-        self._task_progress_result = text
-        self._task_progress_pending = True
 
     def _set_live_watch_time_text(self, text: str) -> None:
         self._set_session_live_watch_time_text(self._active_session_id, text)
@@ -2753,7 +3351,6 @@ class MinerGUI(QMainWindow):
         session.live_watch_time_result = text
         if session_id != self._active_session_id:
             return
-        self._live_watch_time_result = text
         self.watch_time_label.setText(text)
 
     def _complete_task_refresh(self, result_text: str, rerun: bool) -> None:
@@ -2785,38 +3382,14 @@ class MinerGUI(QMainWindow):
         self._capture_active_session()
         self.task_controller.claim_rewards()
 
-    @staticmethod
-    def _find_browser(name: str) -> bool:
-        return BrowserActions.find_browser(name)
-
-    @staticmethod
-    def _detect_default_browser() -> str | None:
-        return BrowserActions.detect_default_browser()
-
-    @staticmethod
-    def _available_browsers() -> list[str]:
-        return BrowserActions.available_browsers()
-
-    @staticmethod
-    def _browser_label(browser: str) -> str:
-        return BrowserActions.browser_label(browser)
-
-    def _pick_browser(self) -> str | None:
-        return self.browser_actions.pick_browser()
-
-    @staticmethod
-    def _browser_try_order(preferred: str | None) -> tuple[str, ...]:
-        return BrowserActions.browser_try_order(preferred)
-
-    @staticmethod
-    def _extract_room_id_from_live_url(text: str) -> int | None:
-        return BrowserActions.extract_room_id_from_live_url(text)
-
     def _apply_auto_room_id(self, room_id: int) -> None:
         changed = self._active_session.rooms_text != str(room_id)
         self.rooms_edit.setText(str(room_id))
         self._active_session.rooms_text = str(room_id)
         if changed:
+            if self._active_session.event_groups:
+                self._clear_stale_task_view(self._active_session)
+            self._active_session.event_groups = ()
             self._active_session.bump_configuration_generation()
         self._on_runtime_inputs_changed()
 
@@ -2841,15 +3414,17 @@ class MinerGUI(QMainWindow):
         sessions = self._scope_sessions()
         self.task_ids_edit.setText(normalized)
         for session in sessions:
-            tasks_changed = parse_task_ids(session.task_ids_text) != task_ids
+            tasks_changed = bool(session.event_groups) or parse_task_ids(session.task_ids_text) != task_ids
+            session.event_groups = ()
             session.task_ids_text = normalized
-            session.pending_start_after_discovery = False
             session.rediscovery_attempted_for_run = False
             if tasks_changed:
                 session.bump_configuration_generation()
                 session.latest_task_snapshot = TaskSnapshot()
                 session.task_progress_result = ""
                 session.task_progress_pending = False
+                if session.session_id == self._active_session_id:
+                    self._render_task_snapshot(session.latest_task_snapshot)
             if session.session_id != self._active_session_id:
                 session.discovery_status_text = (
                     f"已从当前账号同步 {len(task_ids)} 个当天任务，"
@@ -2858,44 +3433,12 @@ class MinerGUI(QMainWindow):
                 session.discovery_status_error = False
             if session.controller.is_running:
                 session.controller.update_task_ids(task_ids)
-        if self._active_session.latest_task_snapshot != self._latest_task_snapshot:
-            self._render_task_snapshot(self._active_session.latest_task_snapshot)
         self._on_runtime_inputs_changed()
         for session in sessions:
             session.task_controller.refresh(manual=False)
-        self._pending_start_after_discovery = False
         logging.getLogger(__name__).info(
             "任务识别结果已应用到%s并分别刷新进度",
             "所有账号" if self.apply_all_switch.isChecked() else "当前账号",
-        )
-
-    def _apply_selected_task_group(
-        self,
-        room_id: int | None,
-        task_groups: list[dict[str, object]],
-    ) -> None:
-        self.browser_actions.apply_selected_task_group(room_id, task_groups)
-
-    def _browser_sniff(
-        self,
-        url_keyword: str | None,
-        hint: str,
-        on_network_match=None,
-        on_cookies=None,
-        on_page_url=None,
-        on_page_html=None,
-        browser_preference: str | None = None,
-        finish_on_any: bool = False,
-    ) -> None:
-        self.browser_actions.browser_sniff(
-            url_keyword,
-            hint,
-            on_network_match=on_network_match,
-            on_cookies=on_cookies,
-            on_page_url=on_page_url,
-            on_page_html=on_page_html,
-            browser_preference=browser_preference,
-            finish_on_any=finish_on_any,
         )
 
     def auto_fetch_room_id(self) -> None:
@@ -2907,8 +3450,6 @@ class MinerGUI(QMainWindow):
     def auto_fetch_task_ids(self) -> None:
         if self._application_state == ApplicationState.DISCOVERING:
             self.browser_actions.cancel_discovery()
-            self._pending_start_after_discovery = False
-            self._active_session.pending_start_after_discovery = False
             self._set_discovery_status("任务识别已取消", False)
             return
         self.browser_actions.auto_fetch_task_ids()
@@ -3010,15 +3551,6 @@ class MinerGUI(QMainWindow):
     def _schedule_live_watch_time_refresh(self) -> None:
         """Deprecated compatibility hook; estimated watch-time polling is off."""
         self._live_watch_time_timer.stop()
-
-    def _sync_config_to_miner(self) -> None:
-        # Runtime configuration is immutable. Only logging verbosity is safe to
-        # change without restarting account-owned clients and task services.
-        verbose = self.verbose_check.isChecked()
-        if verbose != self._last_verbose:
-            self._last_verbose = verbose
-            self._install_logging()
-        self._capture_active_session()
 
     # ---------- desktop runtime / close ----------
 
@@ -3172,6 +3704,7 @@ class MinerGUI(QMainWindow):
         for session_id in enabled_ids:
             session = self._account_sessions.get(session_id)
             if session is not None:
+                session.monitoring_generation += 1
                 session.automatic_guard_started_at = None
                 session.automation_state = AutomationState.OFF
         stopped = self._stop_auto_started_sessions(enabled_ids)

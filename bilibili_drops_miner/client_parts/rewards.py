@@ -27,11 +27,19 @@ def parse_mission_reward_info(
         raise ValueError(f"查询领奖信息失败: {payload.get('message')}")
 
     data = payload.get("data") or {}
+    if not isinstance(data, dict):
+        raise ValueError("领奖资格响应格式错误")
+    returned_id = str(data.get("task_id") or normalized_id).strip()
+    if returned_id != normalized_id:
+        raise ValueError("领奖资格与请求的奖励 ID 不匹配")
+    status = data.get("status")
+    if isinstance(status, bool) or not isinstance(status, (int, str)) or not str(status).lstrip("-").isdigit():
+        raise ValueError("领奖资格响应缺少有效状态")
     reward_info = data.get("reward_info") or {}
     return MissionRewardInfo(
-        task_id=str(data.get("task_id") or normalized_id),
+        task_id=returned_id,
         task_name=str(data.get("task_name") or normalized_id),
-        status=int(data.get("status") or 0),
+        status=int(status),
         message=str(data.get("message") or ""),
         act_id=str(data.get("act_id") or ""),
         act_name=str(data.get("act_name") or ""),

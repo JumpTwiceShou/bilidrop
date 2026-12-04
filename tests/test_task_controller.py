@@ -153,6 +153,34 @@ def test_manual_claim_is_remembered_after_followup_refresh(monkeypatch) -> None:
     assert refreshed[2].status == 3
 
 
+def test_manual_event_claim_reads_all_days_and_publishes_the_confirmed_row(monkeypatch):
+    from bilibili_drops_miner.domain import DiscoveredTaskGroup
+
+    snapshots, sent = [], []
+    controller = _controller(monkeypatch, snapshots, threading.Event())
+    groups = (DiscoveredTaskGroup("DAY1", ("old",)), DiscoveredTaskGroup("DAY3", ("daily",)))
+    controller._get_event_groups = lambda: groups
+    controller._get_task_ids = lambda: ["old", "daily"]
+
+    class EventClient(_FakeClient):
+        async def get_task_progress(self, ids, *, allow_missing):
+            assert ids == ["old", "daily"] and allow_missing
+            task = _progresses()[0]
+            task.check_points[2].cur_value = 170
+            return [task]
+
+        async def receive_all_mission_rewards(self, ids, *, can_claim):
+            assert can_claim()
+            sent.append(ids)
+            return await super().receive_all_mission_rewards(ids)
+
+    monkeypatch.setattr(task_controller_module, "BilibiliClient", EventClient)
+    controller.claim_rewards()
+    _wait_for(lambda: len(snapshots) >= 2)
+    assert sent == [["180"]]
+    assert all(s.progresses[0].check_points[2].is_claimed for s in snapshots)
+
+
 @pytest.mark.parametrize("failure_source", ["query", "runtime"])
 def test_manual_claim_failure_reaches_ui_and_allows_retry(monkeypatch, failure_source):
     controller = _controller(monkeypatch, [], threading.Event())
@@ -209,6 +237,23 @@ def test_idle_refresh_discards_snapshot_queued_before_task_change(monkeypatch):
         callback(*args, **kw)
     assert snapshots == []
     assert controller._latest_task_progresses == []
+
+
+def test_same_task_after_configuration_change_does_not_inherit_remembered_claim(monkeypatch):
+    snapshots = []
+    controller = _controller(monkeypatch, snapshots, threading.Event())
+    generation = [1]
+    controller._get_generation = lambda: generation[0]
+    cookie, ids = controller._get_cookie().strip(), controller._get_task_ids()
+    old = controller._selection_signature(cookie, ids)
+    controller._publish_progress(old, [TaskProgress("daily", "old", 3, 1, 1)])
+    generation[0] += 1
+    controller._publish_progress(old, [TaskProgress("daily", "late", 3, 1, 1)])
+    controller._publish_progress(controller._selection_signature(cookie, ids),
+                                 [TaskProgress("daily", "new", 2, 1, 1)])
+    assert [(s.progresses[0].task_name, s.progresses[0].status) for s in snapshots] == [
+        ("old", 3), ("new", 2)
+    ]
 
 
 def test_idle_claim_does_not_claim_tasks_replaced_during_query(monkeypatch):

@@ -78,7 +78,9 @@ class BilibiliQrLoginService:
         data = payload.get("data")
         if not isinstance(data, dict):
             return QrLoginPollResult(QrLoginState.ERROR, "二维码状态数据无效")
-        code = int(data.get("code") or 0)
+        code = self._status_code(data)
+        if code is None:
+            return QrLoginPollResult(QrLoginState.ERROR, "二维码响应缺少有效状态码")
         if code == 86101:
             return QrLoginPollResult(QrLoginState.PENDING, "等待手机扫描二维码")
         if code == 86090:
@@ -111,6 +113,18 @@ class BilibiliQrLoginService:
         return response
 
     @staticmethod
+    def _status_code(data: dict) -> int | None:
+        value = data.get("code")
+        if type(value) is int:
+            return value
+        if isinstance(value, str):
+            try:
+                return int(value)
+            except ValueError:
+                pass
+        return None
+
+    @staticmethod
     def _payload(response: httpx.Response, action: str) -> dict:
         try:
             payload = response.json()
@@ -118,7 +132,9 @@ class BilibiliQrLoginService:
             raise RuntimeError(f"{action}返回了无法解析的数据") from None
         if not isinstance(payload, dict):
             raise RuntimeError(f"{action}返回格式错误")
-        code = int(payload.get("code") or 0)
+        code = BilibiliQrLoginService._status_code(payload)
+        if code is None:
+            raise RuntimeError(f"{action}返回的状态码无效")
         if code != 0:
             raise RuntimeError(f"{action}失败（状态码 {code}）")
         return payload
@@ -136,6 +152,8 @@ class BilibiliQrLoginService:
                 if separator and name in LOGIN_COOKIE_NAMES and value:
                     values.setdefault(name, value)
 
+        if not values.get("SESSDATA"):
+            return ""
         return join_cookie(
             {name: values[name] for name in LOGIN_COOKIE_NAMES if values.get(name)}
         )

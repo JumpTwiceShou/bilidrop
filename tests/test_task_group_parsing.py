@@ -1,6 +1,68 @@
 import json
 
-from bilibili_drops_miner.utils import extract_bili_live_task_groups
+from bilibili_drops_miner.utils import (
+    _extract_json_object_for_variable,
+    extract_bili_live_task_groups,
+    parse_activity_time_window,
+)
+
+
+def test_json5_comments_quoted_braces_and_property_names_survive_minification():
+    page = r"""<script>window.state = /* group */ ({
+        // } !0 and quotes do not close this object
+        undefined /* key */: !0, text: 'a\'b } !1 undefined',
+        missing: undefined, list: [!1,], /* { */ n: 0x10,
+    }); window.other = {stray: 1};</script>"""
+    assert _extract_json_object_for_variable(page, "window.state") == {
+        "undefined": True, "text": "a'b } !1 undefined",
+        "missing": None, "list": [False], "n": 16,
+    }
+
+
+def test_live_state_skips_html_text_js_strings_comments_and_invalid_assignments():
+    page = """<p>window.state={"bad":1}</p>
+    <script>
+      const example = 'window.state={"bad":2}';
+      const template = `window.state={"bad":3}`;
+      /* window.state={bad:4} */
+      // window.state={bad:5}
+      window.state = {broken:}; other.window.state = {bad:6};
+    </script><script>window.state /* published */ = {good:!0};</script>"""
+    assert _extract_json_object_for_variable(page, "window.state") == {"good": True}
+
+
+def test_non_object_assignment_cannot_borrow_a_later_variable():
+    html = '<script>window.__initialState = null; window.other = {'
+    html += '"EraTasklistPc":[{"tasklist":[{"taskId":"other"}]}],"EvaTabs.Panel":[{}]}</script>'
+    assert extract_bili_live_task_groups(html) == []
+
+
+def test_malformed_legacy_component_does_not_discard_valid_sibling():
+    state = {"EraTasklistPc": [{"tasklist": 1}, {"tasklist": [{"taskId": "ok"}]}],
+             "EvaTabs.Panel": [{}, {}], "EvaTabs": {"unknown": True}}
+    html = f"<script>window.__initialState={json.dumps(state)};</script>"
+    assert extract_bili_live_task_groups(html) == [
+        {"label": "任务组 2", "task_ids": ["ok"], "active": False}
+    ]
+    assert parse_activity_time_window("2026年2月31日 10:00-2026年3月2日 10:00") is None
+
+
+def test_nested_panels_keep_their_own_tasks_and_time_windows():
+    def component(name, props=None, *children):
+        return {"name": name, "props": props or {}, "slots": [{"children": list(children)}]}
+
+    def tasks(task_id):
+        return component("EraTasklistPc", {"tasklist": [{"taskId": task_id}]})
+
+    inner = component("EvaTabs.Panel", {"id": "nested"}, tasks("inner"),
+                      component("EvaText", {"text": "2026年3月1日 10:00-2026年3月2日 10:00"}))
+    outer = component("EvaTabs.Panel", {"id": "parent"}, tasks("outer"),
+                      component("EvaTabs", {"activatedTabPanelId": "nested"}, inner))
+    tree = component("EvaTabs", {"activatedTabPanelId": "parent"}, outer)
+    groups = extract_bili_live_task_groups("window.__BILIACT_EVAPAGEDATA__=" + json.dumps(tree))
+    assert [group["task_ids"] for group in groups] == [["outer"], ["inner"]]
+    assert "start_at" not in groups[0]
+    assert groups[1]["start_at"] == "2026-03-01T10:00:00+08:00"
 
 
 def test_existing_initial_state_task_group_fixture() -> None:

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from bilibili_drops_miner.client import LiveWatchTime
+from bilibili_drops_miner.client_parts.task_parsing import coerce_task_number
 
 
 def format_seconds_zh(total_seconds: int | float) -> str:
@@ -67,6 +69,14 @@ class TaskProgressTableRow:
         return self.status == 2
 
     @property
+    def display_order(self) -> int:
+        if self.is_claimed:
+            return 3
+        if self.is_claimable:
+            return 0
+        return 1 if self.is_completed else 2
+
+    @property
     def reward_text(self) -> str:
         if not self.reward_name:
             return "—"
@@ -79,54 +89,37 @@ class TaskProgressTableRow:
         return self.reward_name
 
 
-def task_progress_table_rows(progresses: list) -> list[TaskProgressTableRow]:
+def task_progress_table_rows(
+    progresses: Iterable, day_labels: Mapping[str, str] | None = None,
+) -> list[TaskProgressTableRow]:
     """Flatten every outer task/checkpoint into independently visible reward rows."""
-
-    rows: list[TaskProgressTableRow] = []
+    rows = []
     for task in progresses:
         task_id = str(getattr(task, "task_id", "") or "").strip()
-        task_label = str(
-            getattr(task, "task_name", "") or task_id or "未命名任务"
-        ).strip()
-        check_points = list(getattr(task, "check_points", []) or [])
-        if not check_points:
-            rows.append(
-                TaskProgressTableRow(
-                    task_id=task_id,
-                    progress_id=task_id,
-                    label=task_label,
-                    cur_value=getattr(task, "cur_value", 0),
-                    limit_value=getattr(task, "limit_value", 0),
-                    status=int(getattr(task, "status", 0) or 0),
-                    is_completed=bool(getattr(task, "is_completed", False)),
-                )
-            )
-            continue
-
-        for index, point in enumerate(check_points, start=1):
-            point_id = str(getattr(point, "sid", "") or "").strip()
-            point_label = str(
-                getattr(point, "alias", "") or point_id or f"奖励节点 {index}"
-            ).strip()
-            label = (
-                task_label
-                if point_label == task_label
-                else f"{task_label} · {point_label}"
-            )
-            rows.append(
-                TaskProgressTableRow(
-                    task_id=task_id,
-                    progress_id=point_id or f"{task_id}:checkpoint:{index}",
-                    label=label,
-                    cur_value=getattr(point, "cur_value", 0),
-                    limit_value=getattr(point, "limit_value", 0),
-                    status=int(getattr(point, "status", 0) or 0),
-                    is_completed=bool(getattr(point, "is_completed", False)),
-                    reward_name=str(getattr(point, "award_name", "") or "").strip(),
-                    reward_count=getattr(point, "award_count", 0),
-                )
-            )
-    return rows
+        task_label = str(getattr(task, "task_name", "") or task_id or "未命名任务").strip()
+        for index, node in enumerate(getattr(task, "check_points", None) or (task,), 1):
+            progress_id, label = task_id, task_label
+            if node is not task:
+                sid = str(getattr(node, "sid", "") or "").strip()
+                alias = str(getattr(node, "alias", "") or sid or f"奖励节点 {index}").strip()
+                progress_id = sid or f"{task_id}:checkpoint:{index}"
+                if alias != task_label:
+                    label = f"{task_label} · {alias}"
+            if day_labels and task_id in day_labels:
+                label = f"{day_labels[task_id]} · {label}"
+            rows.append(TaskProgressTableRow(
+                task_id=task_id,
+                progress_id=progress_id,
+                label=label,
+                cur_value=getattr(node, "cur_value", 0),
+                limit_value=getattr(node, "limit_value", 0),
+                status=int(getattr(node, "status", 0) or 0),
+                is_completed=bool(getattr(node, "is_completed", False)),
+                reward_name=str(getattr(node, "award_name", "") or "").strip(),
+                reward_count=getattr(node, "award_count", 0),
+            ))
+    # Stable within each status, including sibling checkpoints of the same series.
+    return sorted(rows, key=lambda row: row.display_order)
 
 
 def _display_width(text: str) -> int:
@@ -156,15 +149,16 @@ def _format_task_number(value: int | float) -> str:
     return f"{number:g}"
 
 
-def _progress_percent(cur_value: int | float, limit_value: int | float) -> int:
-    try:
-        cur = float(cur_value)
-        limit = float(limit_value)
-    except (TypeError, ValueError):
+def progress_percent(cur_value: int | float, limit_value: int | float) -> int:
+    cur = coerce_task_number(cur_value)
+    limit = coerce_task_number(limit_value)
+    if cur <= 0 or limit <= 0:
         return 0
-    if limit <= 0:
-        return 0
-    return max(0, min(100, int(cur / limit * 100)))
+    if cur >= limit:
+        return 100
+    if isinstance(cur, int) and isinstance(limit, int):
+        return cur * 100 // limit
+    return min(99, int(cur / limit * 100))
 
 
 def _progress_bar(percent: int) -> str:
@@ -203,7 +197,7 @@ def _format_progress_inline(item, value_width: int = 0) -> str:
     value = _progress_value(item)
     if value_width > 0:
         value = value.rjust(value_width)
-    percent = _progress_percent(
+    percent = progress_percent(
         getattr(item, "cur_value", 0),
         getattr(item, "limit_value", 0),
     )

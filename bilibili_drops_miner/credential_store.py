@@ -12,6 +12,7 @@ import tempfile
 import time
 import uuid
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from ctypes import wintypes
 from pathlib import Path
 
@@ -39,14 +40,21 @@ class CredentialStore(ABC):
     def set_metadata(self, key: str, value) -> None:
         raise NotImplementedError
 
+    def read_section(self, key: str) -> tuple[object, Callable[[str], str]]:
+        """Return metadata and a reader for the credentials it references."""
+        return self.get_metadata(key), self.get
+
     def set_batch(
         self,
-        credentials: dict[str, str],
+        credentials: dict[str, str | None],
         metadata: dict[str, object],
     ) -> None:
         """Compatibility fallback; stores may override with an atomic commit."""
         for credential_id, secret in credentials.items():
-            self.set(credential_id, secret)
+            if secret is None:
+                self.delete(credential_id)
+            else:
+                self.set(credential_id, secret)
         for key, value in metadata.items():
             self.set_metadata(key, value)
 
@@ -73,10 +81,15 @@ class MemoryCredentialStore(CredentialStore):
 
     def set_batch(
         self,
-        credentials: dict[str, str],
+        credentials: dict[str, str | None],
         metadata: dict[str, object],
     ) -> None:
-        values = {**self._values, **credentials}
+        values = dict(self._values)
+        for key, secret in credentials.items():
+            if secret is None:
+                values.pop(key, None)
+            else:
+                values[key] = secret
         updated_metadata = copy.deepcopy(self._metadata)
         updated_metadata.update(copy.deepcopy(metadata))
         self._values, self._metadata = values, updated_metadata
@@ -122,7 +135,10 @@ class JsonCredentialStore(CredentialStore):
         self.protected = sys.platform == "win32"
 
     def get(self, credential_id: str) -> str:
-        entry = self._read().get("credentials", {}).get(credential_id)
+        return self._decode_entry(self._read().get("credentials", {}).get(credential_id))
+
+    @staticmethod
+    def _decode_entry(entry) -> str:
         if not isinstance(entry, dict):
             return ""
         encoded = str(entry.get("value") or "")
@@ -134,11 +150,7 @@ class JsonCredentialStore(CredentialStore):
         return raw.decode("utf-8")
 
     def set(self, credential_id: str, secret: str) -> None:
-        if not credential_id.strip():
-            raise ValueError("credential_id 不能为空")
-        payload = self._read()
-        payload.setdefault("credentials", {})[credential_id] = self._encode_secret(secret)
-        self._write(payload)
+        self.set_batch({credential_id: secret}, {})
         if self.get(credential_id) != secret:
             raise OSError("凭据写入校验失败")
 
@@ -161,26 +173,21 @@ class JsonCredentialStore(CredentialStore):
             self._write(payload)
 
     def get_metadata(self, key: str):
-        metadata = self._read().get("metadata", {})
-        if not isinstance(metadata, dict):
-            return None
-        return copy.deepcopy(metadata.get(key))
+        return self.read_section(key)[0]
+
+    def read_section(self, key: str) -> tuple[object, Callable[[str], str]]:
+        payload = self._read()
+        metadata = payload.get("metadata", {})
+        entries = payload.get("credentials", {})
+        section = metadata.get(key) if isinstance(metadata, dict) else None
+        return section, lambda credential_id: self._decode_entry(entries.get(credential_id))
 
     def set_metadata(self, key: str, value) -> None:
-        if not key.strip():
-            raise ValueError("metadata key 不能为空")
-        payload = self._read()
-        metadata = payload.setdefault("metadata", {})
-        if not isinstance(metadata, dict):
-            metadata = {}
-            payload["metadata"] = metadata
-        metadata[key] = copy.deepcopy(value)
-        payload["version"] = max(int(payload.get("version") or 1), 2)
-        self._write(payload)
+        self.set_batch({}, {key: value})
 
     def set_batch(
         self,
-        credentials: dict[str, str],
+        credentials: dict[str, str | None],
         metadata: dict[str, object],
     ) -> None:
         if any(not credential_id.strip() for credential_id in credentials):
@@ -188,11 +195,12 @@ class JsonCredentialStore(CredentialStore):
         if any(not key.strip() for key in metadata):
             raise ValueError("metadata key 不能为空")
         payload = self._read()
-        protected_credentials = {
-            credential_id: self._encode_secret(secret)
-            for credential_id, secret in credentials.items()
-        }
-        payload.setdefault("credentials", {}).update(protected_credentials)
+        entries = payload.setdefault("credentials", {})
+        for key, secret in credentials.items():
+            if secret is None:
+                entries.pop(key, None)
+            else:
+                entries[key] = self._encode_secret(secret)
         if not isinstance(payload.get("metadata"), dict):
             payload["metadata"] = {}
         payload["metadata"].update(copy.deepcopy(metadata))
@@ -233,7 +241,9 @@ class JsonCredentialStore(CredentialStore):
         if not self.path.exists():
             return {"version": 2, "credentials": {}, "metadata": {}}
         payload = json.loads(self.path.read_text(encoding="utf-8"))
-        if not isinstance(payload, dict):
+        if not isinstance(payload, dict) or any(
+            not isinstance(payload.get(key, {}), dict) for key in ("credentials", "metadata")
+        ):
             raise ValueError("凭据存储格式错误")
         return payload
 
