@@ -38,6 +38,7 @@ class BrowserActions:
         get_room_ids: Callable[[], list[int]] | None = None,
         get_cookie: Callable[[], str] | None = None,
         set_discovery_status: Callable[[str, bool], None] | None = None,
+        set_discovery_running: Callable[[bool], None] | None = None,
         show_event_groups: Callable[[int, tuple[DiscoveredTaskGroup, ...]], None] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
@@ -54,6 +55,7 @@ class BrowserActions:
         self._set_discovery_status = set_discovery_status or (
             lambda _text, _error=False: None
         )
+        self._set_discovery_running = set_discovery_running or (lambda _running: None)
         self._logger = logger or logging.getLogger(__name__)
         self._discovery_service = TaskDiscoveryService()
         self._discovery_cancel = threading.Event()
@@ -311,6 +313,7 @@ class BrowserActions:
             self._discovery_inflight = True
             self._discovery_cancel = threading.Event()
             cancel_event = self._discovery_cancel
+        self._set_discovery_running(True)
         room_id = room_ids[0]
         cookie = self._get_cookie().strip()
         preferred_browser = self._preferred_browser
@@ -498,8 +501,13 @@ class BrowserActions:
         self._finish_discovery()
 
     def _finish_discovery(self) -> None:
+        changed = False
         with self._discovery_lock:
-            self._discovery_inflight = False
+            if self._discovery_inflight:
+                changed = True
+                self._discovery_inflight = False
+        if changed:
+            self._set_discovery_running(False)
 
     def _discovery_is_current(self, cancel_event: threading.Event) -> bool:
         return cancel_event is self._discovery_cancel and not cancel_event.is_set()

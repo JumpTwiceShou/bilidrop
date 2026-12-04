@@ -588,6 +588,57 @@ def test_application_states_control_actions_and_fields(
     )
 
 
+def test_loaded_discovery_status_releases_running_state(window):
+    session = window._active_session
+    session.cookie = "DedeUserID=10001; SESSDATA=fixture"
+    session.rooms_text = "23612045"
+    window.cookie_edit.setText(session.cookie)
+    window.rooms_edit.setText(session.rooms_text)
+
+    window._set_discovery_running(True)
+    assert window._application_state == ApplicationState.DISCOVERING
+    assert window.start_btn.isEnabled()
+
+    window._set_discovery_status("正在查询各赛日奖励", False)
+    assert window._application_state == ApplicationState.DISCOVERING
+
+    window._set_discovery_running(False)
+    assert window._application_state == ApplicationState.IDLE
+    assert window.discover_btn.text() == "识别当前任务"
+    assert window.start_btn.isEnabled()
+
+
+def test_start_cancels_incomplete_discovery_and_starts_without_task_ids(
+    window,
+    monkeypatch,
+):
+    session = window._active_session
+    session.controller = _FakeWorkerController()
+    session.cookie = "DedeUserID=10001; SESSDATA=fixture"
+    session.login_state = LoginState.VALID
+    session.rooms_text = "23612045"
+    session.task_ids_text = ""
+    window.cookie_edit.setText(session.cookie)
+    window.rooms_edit.setText(session.rooms_text)
+    window.task_ids_edit.clear()
+    cancelled: list[bool] = []
+    monkeypatch.setattr(
+        window.browser_actions,
+        "cancel_discovery",
+        lambda: cancelled.append(True),
+    )
+    monkeypatch.setattr(window, "_automatic_mining_tick", lambda: None)
+    window._set_discovery_running(True)
+
+    window.toggle_run_scope()
+
+    assert cancelled == [True]
+    assert session.controller.starts == 1
+    assert session.controller.is_running
+    assert session.controller.configs[0].task_ids == []
+    assert "未识别任务，已直接开始挂机" in session.discovery_status_text
+
+
 def test_structured_task_snapshot_populates_table(window) -> None:
     window._set_application_state(ApplicationState.RUNNING)
     window._apply_task_snapshot(
@@ -1969,7 +2020,8 @@ def test_event_monitor_claims_across_tabs_and_sorts_by_live_reward_state(window,
     session.login_state = LoginState.VALID
     monkeypatch.setattr(window, "_automatic_mining_tick", lambda: None)
     window.start()
-    assert session.session_id in window._automatic_mining_session_ids and not session.controller.is_running
+    assert session.session_id in window._automatic_mining_session_ids
+    assert session.controller.is_running
     today = datetime.now(ZoneInfo("Asia/Shanghai")).replace(hour=0, minute=0, second=0, microsecond=0)
     first = today + timedelta(days={"current": 0, "future": 3, "expired": -10, "unknown": 0}[dates])
     groups = tuple(
@@ -2053,7 +2105,8 @@ def test_event_monitor_claims_across_tabs_and_sorts_by_live_reward_state(window,
     assert reads == [("old", "three", "four", "timer")] * 6
     assert session.event_timer_minutes == 3 and session.event_groups == groups
     assert session.controller.is_running
-    assert session.controller.configs[0].task_ids == ["old", "three", "four"]
+    assert session.controller.configs[0].task_ids == []
+    assert ["old", "three", "four"] in session.controller.task_id_updates
 
 
 def test_event_timer_increase_starts_the_original_runtime(window):

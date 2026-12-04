@@ -190,6 +190,7 @@ class MinerGUI(QMainWindow):
             set_cookie=self._apply_auto_cookie,
             set_task_ids=self._apply_auto_task_ids,
             show_event_groups=self._show_event_reward_groups,
+            set_discovery_running=self._set_discovery_running,
             get_room_ids=lambda: parse_room_ids(self.rooms_edit.text().strip()),
             get_cookie=lambda: self.cookie_edit.text().strip(),
             set_discovery_status=self._set_discovery_status,
@@ -489,6 +490,7 @@ class MinerGUI(QMainWindow):
             self._restore_active_session()
             return
         self.browser_actions.cancel_discovery()
+        self._set_discovery_running(False)
         if self._application_state == ApplicationState.DISCOVERING:
             self._set_discovery_status("任务识别已取消", False)
         self._capture_active_session(preserve_account_fields=preserve_account_fields)
@@ -1587,6 +1589,13 @@ class MinerGUI(QMainWindow):
     ) -> None:
         if not sessions:
             return
+        if self._application_state == ApplicationState.DISCOVERING:
+            self.browser_actions.cancel_discovery()
+            self._set_discovery_running(False)
+            self._set_discovery_status(
+                "未等待识别完成，正在直接启动原版挂机",
+                False,
+            )
         template = self._active_session
         now = monotonic()
         for session in sessions:
@@ -1599,10 +1608,6 @@ class MinerGUI(QMainWindow):
             session.monitoring_generation += 1
         for session in sessions:
             session.automation_status_text = ""
-            try:
-                first_room = parse_room_ids(session.rooms_text)[:1]
-            except ValueError:
-                first_room = []
             if session.event_groups:
                 session.controller.update_task_ids(
                     list(event_reward_task_ids(session.event_groups))
@@ -1617,17 +1622,6 @@ class MinerGUI(QMainWindow):
                     if started or session.controller.is_running
                     else "正在检查登录状态，确认后启动原版挂机"
                 )
-                continue
-            # A fresh Overwatch room needs the published reward series before
-            # the original runtime can poll every event day.
-            discover_event = (
-                first_room == [OVERWATCH_ESPORTS_ROOM_ID]
-                and not session.task_ids_text
-                and session.login_state == LoginState.VALID
-                and session.cookie.strip()
-            )
-            if discover_event:
-                session.automation_status_text = "正在检查各赛日的观赛计时和可领奖励"
                 continue
             continue_completed = False
             if self._watch_already_completed_today(session):
@@ -2748,7 +2742,7 @@ class MinerGUI(QMainWindow):
         )
         action_blocked = any(
             session.application_state
-            in {ApplicationState.DISCOVERING, ApplicationState.STOPPING}
+            == ApplicationState.STOPPING
             for session in sessions
         )
         auto_enabled = any(
@@ -3308,15 +3302,18 @@ class MinerGUI(QMainWindow):
             session.discovery_status_text = text
             session.discovery_status_error = error
         self._set_discovery_status_style(error)
-        if text.startswith("正在") and not self.worker_controller.is_running:
-            self._set_application_state(ApplicationState.DISCOVERING)
+
+    def _set_discovery_running(self, running: bool) -> None:
+        if not self._ui_alive:
+            return
+        if running:
+            if not self.worker_controller.is_running:
+                self._set_application_state(ApplicationState.DISCOVERING)
         elif (
             self._application_state == ApplicationState.DISCOVERING
             and not self.worker_controller.is_running
         ):
-            self._set_application_state(
-                ApplicationState.ERROR if error else ApplicationState.IDLE
-            )
+            self._set_application_state(ApplicationState.IDLE)
 
     def _set_discovery_status_style(self, error: bool) -> None:
         self.discovery_status_label.setStyleSheet(
@@ -3450,6 +3447,7 @@ class MinerGUI(QMainWindow):
     def auto_fetch_task_ids(self) -> None:
         if self._application_state == ApplicationState.DISCOVERING:
             self.browser_actions.cancel_discovery()
+            self._set_discovery_running(False)
             self._set_discovery_status("任务识别已取消", False)
             return
         self.browser_actions.auto_fetch_task_ids()

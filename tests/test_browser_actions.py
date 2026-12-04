@@ -51,6 +51,46 @@ def test_selected_browser_and_cookie_are_reused_for_background_discovery(
     assert captured["cookie"] == "SESSDATA=fixture"
 
 
+def test_discovery_running_callback_releases_after_result() -> None:
+    phases: list[bool] = []
+    finished = threading.Event()
+    called = threading.Event()
+
+    class DiscoveryService:
+        def discover(self, room_id, **_kwargs):
+            called.set()
+            return TaskDiscoveryResult(
+                room_id=room_id,
+                status=DiscoveryStatus.CANCELLED,
+                message="任务识别已取消",
+            )
+
+    def set_running(running: bool) -> None:
+        phases.append(running)
+        if not running:
+            finished.set()
+
+    actions = browser_actions_module.BrowserActions(
+        parent=None,
+        show_warning=lambda *_args: None,
+        show_error=lambda *_args: None,
+        post_ui_task=lambda callback, *args: callback(*args),
+        set_room_id=lambda _room_id: None,
+        set_cookie=lambda _cookie: None,
+        set_task_ids=lambda _task_ids: None,
+        get_room_ids=lambda: [23612045],
+        get_cookie=lambda: "",
+        set_discovery_running=set_running,
+    )
+    actions._discovery_service = DiscoveryService()
+
+    actions.auto_fetch_task_ids()
+
+    assert called.wait(2)
+    assert finished.wait(2)
+    assert phases == [True, False]
+
+
 def test_offline_result_automatically_starts_visible_browser_fallback(
     monkeypatch,
 ) -> None:

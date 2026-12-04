@@ -1,11 +1,11 @@
-# BiliDrop v2.1.2
+# BiliDrop v2.1.3
 
 BiliDrop 是面向 Windows 的 Bilibili 直播掉宝助手。登录账号并填写直播间后，它可以发送
 观看心跳、识别当天任务、展示每个奖励节点的进度，并在达标后自动领取奖励。
 
 > **下载最新版：** [前往 GitHub Releases 下载 BiliDrop](https://github.com/JumpTwiceShou/bilidrop/releases/latest)
 
-> **v2.1.2 更新：** 兼容新版活动页格式，修复多赛日识别、计时驱动挂机和挂机中自动领奖。[查看更新说明](docs/release-notes-v2.1.2.md)
+> **v2.1.3 更新：** 兼容新版活动页格式，修复识别完成后仍停在“识别中”，并允许未识别成功时直接开始挂机。[查看更新说明](docs/release-notes-v2.1.3.md)
 
 > **v2.1.0 更新：** 单账号自动追赶使用 32 个会话，多账号每账号使用 16 个；新增仅本次
 > 100 会话加速和持续固定 32；开始按钮已整合后台任务检测，并强化账号级设置与请求限频协调。
@@ -268,6 +268,7 @@ Windows 构建时，脚本会将 PyInstaller 子进程的 PATH 限定为 Python 
 
 ## 项目文档
 
+- [v2.1.3 更新说明](docs/release-notes-v2.1.3.md)
 - [v2.1.2 更新说明](docs/release-notes-v2.1.2.md)
 - [v2.1.1 更新说明](docs/release-notes-v2.1.1.md)
 - [v2.1.0 更新说明](docs/release-notes-v2.1.0.md)
